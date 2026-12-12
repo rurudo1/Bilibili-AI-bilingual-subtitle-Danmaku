@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BiliQwen AI 双语字幕</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img src="../icons/icon48.png" alt="logo" class="logo" />
+        <div>
+          <h1>BiliQwen AI 字幕</h1>
+          <p class="sub">千问 ASR 切片识别 + 双语翻译</p>
+        </div>
+      </div>
+      <button id="btnOptions" class="icon-btn" title="打开完整设置">⚙️</button>
+    </header>
+
+    <div id="apiWarning" class="warn-box hidden">
+      尚未填写阿里云百炼 API Key，请先前往设置页配置。
+      <button id="btnGoConfig" class="link-btn">立即配置 →</button>
+    </div>
+
+    <section class="card">
+      <div class="video-meta">
+        <div id="videoTitle" class="video-title">正在检测当前标签页...</div>
+        <div id="videoSub" class="video-sub">请打开任意 B 站视频页使用</div>
+      </div>
+
+      <button id="btnToggle" class="primary-btn" disabled>开启 AI 双语字幕</button>
+
+      <div class="quick-grid">
+        <label class="field">
+          <span>目标语言</span>
+          <select id="targetLang"></select>
+        </label>
+        <label class="field">
+          <span>显示模式</span>
+          <select id="displayMode">
+            <option value="bilingual_trans_top">双语（译文在上）</option>
+            <option value="bilingual_orig_top">双语（原文在上）</option>
+            <option value="trans_only">仅显示译文</option>
+            <option value="orig_only">仅显示原文</option>
+            <option value="hidden">隐藏字幕</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="dm-check">
+        <input type="checkbox" id="danmakuEnabled" />
+        <span>开启 AI 双语精选弹幕（去重限流 + 字幕上下文）</span>
+      </label>
+
+      <div class="actions-row">
+        <button id="btnRetranslate" class="sec-btn" disabled>重翻本片</button>
+        <button id="btnExport" class="sec-btn" disabled>导出 SRT</button>
+        <button id="btnFullSettings" class="sec-btn">完整设置</button>
+      </div>
+    </section>
+
+    <section class="card budget-card">
+      <div class="budget-top">
+        <span id="budgetTitle">本月预估账单</span>
+        <strong id="budgetAmount">$0.00 / $10.00</strong>
+      </div>
+      <div class="budget-bar-bg">
+        <div id="budgetBarFill" class="budget-bar-fill" style="width: 0%"></div>
+      </div>
+      <div id="budgetDetail" class="budget-detail">翻译: 0 tokens · ASR: 0.0 分钟</div>
+    </section>
+
+    <footer class="footer">
+      <span id="modelSummary">ASR: - · 翻译: -</span>
+    </footer>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

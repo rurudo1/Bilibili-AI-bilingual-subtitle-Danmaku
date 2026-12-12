@@ -1,0 +1,497 @@
+import {
+  DEFAULT_SYSTEM_PROMPT,
+  DEFAULT_USER_PROMPT,
+  DEFAULT_DANMAKU_SYSTEM_PROMPT,
+  DEFAULT_DANMAKU_USER_PROMPT,
+  getEffectiveTranslateConfig,
+  getTargetLanguagePromptName
+} from '../shared/config-esm.js';
+import { recordLlmUsage } from './usage-tracker.js';
+
+function matchScope(entryScope, videoMeta) {
+  const s = (entryScope || '').trim();
+  if (!s) return true;
+  const hay = `${videoMeta.title || ''} ${videoMeta.owner || ''} ${videoMeta.desc || ''}`.toLowerCase();
+  return s
+    .split(/[,，|]/)
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean)
+    .some((k) => hay.includes(k));
+}
+
+function selectGlossaryForBatch(glossary, videoMeta, batchTexts, onlyMatched) {
+  const valid = (glossary || []).filter(
+    (g) => g && g.enabled !== false && g.source && g.target && matchScope(g.scope, videoMeta)
+  );
+  if (!onlyMatched) return valid;
+
+  const combined = batchTexts.join('\n').toLowerCase();
+  return valid.filter((g) => combined.includes(String(g.source).toLowerCase()));
+}
+
+function formatGlossary(entries) {
+  if (!entries || entries.length === 0) return '(None)';
+  return entries.map((g) => `- ${g.source} => ${g.target}`).join('\n');
+}
+
+function formatContext(contextItems) {
+  if (!contextItems || contextItems.length === 0) return '(None)';
+  return contextItems
+    .map((c) => {
+      if (c.trans) return `[Orig] ${c.text}\n[Trans] ${c.trans}`;
+      return `[Orig] ${c.text}`;
+    })
+    .join('\n');
+}
+
+function renderTemplate(template, vars) {
+  return String(template || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, key) => {
+    return Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : '';
+  });
+}
+
+function stripThinking(text) {
+  return String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+function extractTranslationMap(rawContent, expectedCount) {
+  const cleaned = stripThinking(rawContent);
+  const candidates = [];
+
+  // 1. JSON fenced code block
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let m;
+  while ((m = fenceRegex.exec(cleaned)) !== null) {
+    candidates.push(m[1].trim());
+  }
+  // 2. Full string
+  candidates.push(cleaned);
+  // 3. First {...} block
+  const firstObj = cleaned.indexOf('{');
+  const lastObj = cleaned.lastIndexOf('}');
+  if (firstObj !== -1 && lastObj > firstObj) {
+    candidates.push(cleaned.slice(firstObj, lastObj + 1));
+  }
+  // 4. First [...] block
+  const firstArr = cleaned.indexOf('[');
+  const lastArr = cleaned.lastIndexOf(']');
+  if (firstArr !== -1 && lastArr > firstArr) {
+    candidates.push(cleaned.slice(firstArr, lastArr + 1));
+  }
+
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed && parsed.translations)
+          ? parsed.translations
+          : Array.isArray(parsed && parsed.subtitles)
+            ? parsed.subtitles
+            : Array.isArray(parsed && parsed.items)
+              ? parsed.items
+              : null;
+
+      if (list) {
+        const map = new Map();
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          if (item && typeof item === 'object') {
+            const id = Number.isInteger(Number(item.id)) ? Number(item.id) : i;
+            const text = item.text ?? item.translation ?? item.trans ?? item.target ?? '';
+            if (typeof text === 'string' && text.trim()) {
+              map.set(id, text.trim());
+            }
+          } else if (typeof item === 'string' && item.trim()) {
+            map.set(i, item.trim());
+          }
+        }
+        if (map.size > 0) return map;
+      }
+
+      // Handle object map like {"0": "...", "1": "..."}
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const map = new Map();
+        for (const [k, v] of Object.entries(parsed)) {
+          const numKey = Number(k);
+          if (Number.isInteger(numKey) && typeof v === 'string' && v.trim()) {
+            map.set(numKey, v.trim());
+          }
+        }
+        if (map.size > 0) return map;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  // Fallback: line-by-line if exact count matches
+  const nonEmptyLines = cleaned
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\s*\d+[\.\):：\-]\s*/, '').trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === expectedCount) {
+    const map = new Map();
+    nonEmptyLines.forEach((line, i) => map.set(i, line));
+    return map;
+  }
+
+  throw new Error(`无法解析翻译模型返回的 JSON 内容: ${cleaned.slice(0, 260)}`);
+}
+
+async function callChatCompletions(
+  messages,
+  settings,
+  signal,
+  { useJsonMode = true, useReasoningEffort = true, modelOverride = '', usageKind = 'subtitle' } = {}
+) {
+  const cfg = getEffectiveTranslateConfig(settings, modelOverride);
+  if (!cfg.baseUrl) {
+    throw new Error('尚未配置翻译 API 地址（Base URL）。');
+  }
+  if (!cfg.apiKey) {
+    throw new Error('尚未配置翻译 API Key（或百炼 API Key）。');
+  }
+  if (!cfg.model) {
+    throw new Error('尚未配置翻译模型名称。');
+  }
+
+  const body = {
+    model: cfg.model,
+    messages,
+    temperature: cfg.temperature
+  };
+  if (useJsonMode) {
+    body.response_format = { type: 'json_object' };
+  }
+  if (useReasoningEffort && cfg.reasoningEffort) {
+    body.reasoning_effort = cfg.reasoningEffort;
+  }
+
+  const res = await fetch(cfg.baseUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.apiKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body),
+    signal
+  });
+
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+
+  if (!res.ok) {
+    const errDetail = (json && json.error && json.error.message) || (json && json.message) || text;
+    // Some providers reject reasoning_effort on non-reasoning models
+    if (useReasoningEffort && cfg.reasoningEffort && res.status === 400 && /reasoning_effort/i.test(errDetail)) {
+      return callChatCompletions(messages, settings, signal, {
+        useJsonMode,
+        useReasoningEffort: false,
+        modelOverride,
+        usageKind
+      });
+    }
+    // Some OpenAI-compatible providers or models reject response_format: json_object
+    if (useJsonMode && res.status === 400 && /response_format|json_object/i.test(errDetail)) {
+      return callChatCompletions(messages, settings, signal, {
+        useJsonMode: false,
+        useReasoningEffort,
+        modelOverride,
+        usageKind
+      });
+    }
+    throw new Error(`翻译接口报错 (${res.status}): ${String(errDetail).slice(0, 300)}`);
+  }
+
+  const content =
+    json &&
+    json.choices &&
+    json.choices[0] &&
+    json.choices[0].message &&
+    json.choices[0].message.content;
+
+  const fallbackInputText = Array.isArray(messages)
+    ? messages.map((m) => (m && m.content ? String(m.content) : '')).join('\n')
+    : '';
+  const usagePayload = (json && (json.usage || json.usageMetadata)) || null;
+  try {
+    await recordLlmUsage({
+      model: cfg.model,
+      responseModel: (json && json.model) || '',
+      usage: usagePayload,
+      kind: usageKind,
+      settings,
+      fallbackInputText,
+      fallbackOutputText: typeof content === 'string' ? content : ''
+    });
+  } catch (usageErr) {
+    console.warn('[BiliQwen] 记录翻译用量失败:', usageErr);
+  }
+
+  if (typeof content !== 'string' || !content.trim()) {
+    throw new Error(`翻译接口返回空内容: ${text.slice(0, 260)}`);
+  }
+  return content;
+}
+
+async function translateSingleBatch(batchCues, contextItems, videoMeta, settings, signal) {
+  const targetLang = getTargetLanguagePromptName(settings);
+  const matchedGlossary = selectGlossaryForBatch(
+    settings.glossary,
+    videoMeta || {},
+    batchCues.map((c) => c.text),
+    settings.onlyMatchedGlossary !== false
+  );
+
+  const subtitlesPayload = batchCues.map((c, idx) => ({
+    id: idx,
+    text: c.text
+  }));
+
+  const vars = {
+    source_lang: settings.asrLanguage || 'auto',
+    target_lang: targetLang,
+    video_title: (videoMeta && videoMeta.title) || '(Unknown)',
+    video_desc: ((videoMeta && videoMeta.desc) || '').slice(0, 240) || '(None)',
+    glossary: formatGlossary(matchedGlossary),
+    context: formatContext(contextItems),
+    subtitles_json: JSON.stringify(subtitlesPayload, null, 0)
+  };
+
+  const sysPrompt = renderTemplate(settings.systemPrompt || DEFAULT_SYSTEM_PROMPT, vars);
+  const usrPrompt = renderTemplate(settings.userPrompt || DEFAULT_USER_PROMPT, vars);
+
+  const rawContent = await callChatCompletions(
+    [
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: usrPrompt }
+    ],
+    settings,
+    signal,
+    { useJsonMode: true }
+  );
+
+  const transMap = extractTranslationMap(rawContent, batchCues.length);
+
+  // Retry once for any missing ids
+  const missingIndices = [];
+  for (let i = 0; i < batchCues.length; i++) {
+    if (!transMap.has(i)) missingIndices.push(i);
+  }
+
+  if (missingIndices.length > 0 && missingIndices.length < batchCues.length) {
+    const retryPayload = missingIndices.map((idx) => ({
+      id: idx,
+      text: batchCues[idx].text
+    }));
+    const retryVars = Object.assign({}, vars, {
+      subtitles_json: JSON.stringify(retryPayload, null, 0)
+    });
+    try {
+      const retryRaw = await callChatCompletions(
+        [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: renderTemplate(settings.userPrompt || DEFAULT_USER_PROMPT, retryVars) }
+        ],
+        settings,
+        signal,
+        { useJsonMode: true }
+      );
+      const retryMap = extractTranslationMap(retryRaw, retryPayload.length);
+      for (let j = 0; j < missingIndices.length; j++) {
+        const origId = missingIndices[j];
+        const found = retryMap.get(origId) || retryMap.get(j);
+        if (found) transMap.set(origId, found);
+      }
+    } catch {
+      // Keep partial results and fall back to original text for missing lines
+    }
+  }
+
+  return batchCues.map((c, idx) => ({
+    start: c.start,
+    end: c.end,
+    text: c.text,
+    trans: transMap.get(idx) || c.text
+  }));
+}
+
+export async function translateSliceCues({ cues, initialContext, videoMeta, settings, signal }) {
+  if (!Array.isArray(cues) || cues.length === 0) return [];
+
+  const batchSize = Math.max(1, Math.min(80, Number(settings.batchSize) || 20));
+  const ctxCount = Math.max(0, Math.min(20, Number(settings.contextLines) || 4));
+  const concurrency = Math.max(1, Math.min(5, Number(settings.translateConcurrency) || 2));
+
+  const batches = [];
+  for (let i = 0; i < cues.length; i += batchSize) {
+    batches.push({
+      batchIndex: batches.length,
+      startIdx: i,
+      items: cues.slice(i, i + batchSize)
+    });
+  }
+
+  const results = new Array(batches.length);
+
+  if (concurrency === 1) {
+    // Sequential mode: pass exact translated tail as rolling context
+    let rollingCtx = Array.isArray(initialContext) ? initialContext.slice(-ctxCount) : [];
+    for (let i = 0; i < batches.length; i++) {
+      const translated = await translateSingleBatch(
+        batches[i].items,
+        rollingCtx,
+        videoMeta,
+        settings,
+        signal
+      );
+      results[i] = translated;
+      rollingCtx = ctxCount > 0 ? translated.slice(-ctxCount) : [];
+    }
+  } else {
+    // Concurrent worker pool: batch 0 gets prior slice's translated context; later batches get preceding original cues
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, batches.length) }, async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= batches.length) break;
+        const batch = batches[idx];
+        let ctx = [];
+        if (ctxCount > 0) {
+          if (idx === 0) {
+            ctx = Array.isArray(initialContext) ? initialContext.slice(-ctxCount) : [];
+          } else {
+            ctx = cues.slice(Math.max(0, batch.startIdx - ctxCount), batch.startIdx);
+          }
+        }
+        results[idx] = await translateSingleBatch(batch.items, ctx, videoMeta, settings, signal);
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  return results.flat();
+}
+
+function formatSubtitleContextForDanmaku(subCues) {
+  if (!Array.isArray(subCues) || subCues.length === 0) return '(No subtitle context available)';
+  return subCues
+    .slice(0, 60)
+    .map((c) => `[${Math.floor(c.start)}s] ${c.text}`)
+    .join('\n');
+}
+
+async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, settings, signal) {
+  const targetLang = getTargetLanguagePromptName(settings);
+  const matchedGlossary = selectGlossaryForBatch(
+    settings.glossary,
+    videoMeta || {},
+    items.map((d) => d.text),
+    settings.onlyMatchedGlossary !== false
+  );
+
+  const payload = items.map((d, idx) => ({
+    id: idx,
+    t: Math.floor(d.time || 0),
+    text: d.text
+  }));
+
+  const vars = {
+    source_lang: settings.asrLanguage || 'auto',
+    target_lang: targetLang,
+    video_title: (videoMeta && videoMeta.title) || '(Unknown)',
+    glossary: formatGlossary(matchedGlossary),
+    subtitle_context: formatSubtitleContextForDanmaku(subtitleContext),
+    danmaku_json: JSON.stringify(payload, null, 0)
+  };
+
+  const sysPrompt = renderTemplate(settings.danmakuSystemPrompt || DEFAULT_DANMAKU_SYSTEM_PROMPT, vars);
+  const usrPrompt = renderTemplate(settings.danmakuUserPrompt || DEFAULT_DANMAKU_USER_PROMPT, vars);
+
+  const rawContent = await callChatCompletions(
+    [
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: usrPrompt }
+    ],
+    settings,
+    signal,
+    {
+      useJsonMode: true,
+      modelOverride: settings.danmakuCustomModel || '',
+      usageKind: 'danmaku'
+    }
+  );
+
+  const transMap = extractTranslationMap(rawContent, items.length);
+  return items.map((d, idx) => ({
+    text: d.text,
+    trans: transMap.get(idx) || d.text
+  }));
+}
+
+export async function translateDanmakuSlice({ items, subtitleContext, videoMeta, settings, signal }) {
+  if (!Array.isArray(items) || items.length === 0) return {};
+
+  const batchSize = Math.max(10, Math.min(100, Number(settings.danmakuBatchSize) || 45));
+  const concurrency = Math.max(1, Math.min(4, Number(settings.translateConcurrency) || 2));
+
+  const batches = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    batches.push(items.slice(i, i + batchSize));
+  }
+
+  const dict = {};
+  let cursor = 0;
+
+  const workers = Array.from({ length: Math.min(concurrency, batches.length) }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= batches.length) break;
+      const batch = batches[idx];
+      // Narrow subtitle context to the time span of this danmaku batch (+/- 10s)
+      const minT = Math.min(...batch.map((d) => Number(d.time) || 0)) - 10;
+      const maxT = Math.max(...batch.map((d) => Number(d.time) || 0)) + 10;
+      const localSubCtx = Array.isArray(subtitleContext)
+        ? subtitleContext.filter((c) => c.end >= minT && c.start <= maxT)
+        : [];
+
+      const translated = await translateDanmakuSingleBatch(
+        batch,
+        localSubCtx,
+        videoMeta,
+        settings,
+        signal
+      );
+      for (const pair of translated) {
+        if (pair.text && pair.trans) {
+          dict[pair.text] = pair.trans;
+        }
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  return dict;
+}
+
+export async function testTranslateConnection(settings) {
+  const start = Date.now();
+  const sample = [{ start: 0, end: 2, text: '大家好，欢迎一键三连！' }];
+  const translated = await translateSingleBatch(
+    sample,
+    [],
+    { title: '测试视频', desc: '' },
+    settings
+  );
+  return {
+    ok: true,
+    latencyMs: Date.now() - start,
+    sampleResult: translated[0] ? translated[0].trans : ''
+  };
+}

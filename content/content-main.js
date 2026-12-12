@@ -1,0 +1,1685 @@
+(function () {
+  'use strict';
+
+  const Config = window.BiliQwenConfig;
+  const Cache = window.BiliQwenCache;
+  const { BiliAudioSlicer, buildSlicePlan } = window.BiliQwenSlicer;
+  const { BiliDanmakuManager } = window.BiliQwenDanmaku;
+  const BiliSubtitleOverlay = window.BiliSubtitleOverlay;
+
+  const danmakuManager = new BiliDanmakuManager();
+
+  let settings = Config.mergeSettings({});
+  let currentVideoKey = '';
+  let currentSnapshot = null;
+  let slicer = null;
+  let slices = [];
+  let sliceStates = new Map(); // sliceIndex -> { status, error, cues }
+  let inFlightSlices = new Map(); // sliceIndex -> runToken (synchronous lock BEFORE any await!)
+  let sliceRunSeq = 0;
+  let mergedCues = [];
+  let activeOfficialTrack = null; // { id, lan, lan_doc, subtitle_url, isAi }
+  let officialSourceCues = null; // full cues fetched from Bilibili official subtitle JSON
+  let forceQwenAsrForVideo = false;
+  let initPromise = null;
+  let initFailedMessage = '';
+  let isEnabled = false;
+  let resumeOnNextVideoReady = false;
+  let lastRouteKey = '';
+  let spaTimers = [];
+  let spaSwitchedAtMs = 0;
+  let officialStatusWaiters = [];
+  let playUrlWaiters = [];
+
+  const diagLogs = [];
+  function diag(tag, detail) {
+    const ts = new Date().toTimeString().slice(0, 8);
+    const line = `[${ts}] ${tag} ${detail !== undefined ? (typeof detail === 'string' ? detail : JSON.stringify(detail)) : ''}`;
+    diagLogs.push(line);
+    if (diagLogs.length > 60) diagLogs.shift();
+    try {
+      console.log('[BiliQwen]', tag, detail !== undefined ? detail : '');
+    } catch {
+      // Ignore
+    }
+  }
+
+  function resolveOfficialStatusWaiters() {
+    const list = officialStatusWaiters.splice(0, officialStatusWaiters.length);
+    for (const fn of list) fn();
+  }
+
+  function resolvePlayUrlWaiters() {
+    const list = playUrlWaiters.splice(0, playUrlWaiters.length);
+    for (const fn of list) fn();
+  }
+
+  function waitForPlayUrlReady(mySession, timeoutMs = 3000) {
+    if (
+      currentSnapshot &&
+      ((currentSnapshot.audioStreams && currentSnapshot.audioStreams.length > 0) || currentSnapshot.durlFallback)
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      playUrlWaiters.push(() => {
+        if (mySession === sessionId) finish();
+        else finish();
+      });
+    });
+  }
+
+  function waitForOfficialSubtitleStatus(mySession, timeoutMs = 2500) {
+    if (
+      !currentSnapshot ||
+      currentSnapshot.hasOfficialSubtitles !== null ||
+      (Array.isArray(currentSnapshot.officialSubtitles) && currentSnapshot.officialSubtitles.length > 0)
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      officialStatusWaiters.push(() => {
+        if (mySession === sessionId) finish();
+        else finish();
+      });
+    });
+  }
+  let currentSliceIndex = 0;
+  let sessionId = 0;
+  let videoEl = null;
+  let lastTickMs = 0;
+  let autoStartAttemptedForVideo = '';
+
+  let pendingPageReqId = 0;
+  const pageReqResolvers = new Map();
+
+  function requestPageInfo(timeoutMs = 1500) {
+    return new Promise((resolve) => {
+      const reqId = ++pendingPageReqId;
+      const timer = setTimeout(() => {
+        pageReqResolvers.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      pageReqResolvers.set(reqId, (snapshot) => {
+        clearTimeout(timer);
+        resolve(snapshot);
+      });
+      window.postMessage({ source: 'biliqwen-content', type: 'REQUEST_PAGE_INFO', requestId: reqId }, '*');
+    });
+  }
+
+  function requestDanmakuSegFromBridge(cid, segmentIndex, timeoutMs = 800) {
+    return new Promise((resolve) => {
+      const reqId = ++pendingPageReqId;
+      const timer = setTimeout(() => {
+        pageReqResolvers.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      pageReqResolvers.set(reqId, (b64) => {
+        clearTimeout(timer);
+        resolve(b64);
+      });
+      window.postMessage(
+        { source: 'biliqwen-content', type: 'REQUEST_DANMAKU_SEG', requestId: reqId, cid, segmentIndex },
+        '*'
+      );
+    });
+  }
+
+  function requestSubtitleBodyFromBridge(url, timeoutMs = 4000) {
+    return new Promise((resolve) => {
+      const reqId = ++pendingPageReqId;
+      const timer = setTimeout(() => {
+        pageReqResolvers.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      pageReqResolvers.set(reqId, (body) => {
+        clearTimeout(timer);
+        resolve(body);
+      });
+      window.postMessage(
+        { source: 'biliqwen-content', type: 'REQUEST_SUBTITLE_BODY', requestId: reqId, url },
+        '*'
+      );
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data || event.data.source !== 'biliqwen-page-bridge') {
+      return;
+    }
+    const { type, payload } = event.data;
+    if (type === 'PAGE_INFO_RESPONSE' && payload) {
+      const fn = pageReqResolvers.get(payload.requestId);
+      if (fn) {
+        pageReqResolvers.delete(payload.requestId);
+        fn(payload.snapshot);
+      }
+    } else if (type === 'DANMAKU_SEG_RESPONSE' && payload) {
+      const fn = pageReqResolvers.get(payload.requestId);
+      if (fn) {
+        pageReqResolvers.delete(payload.requestId);
+        fn(payload.base64);
+      }
+    } else if (type === 'SUBTITLE_BODY_RESPONSE' && payload) {
+      const fn = pageReqResolvers.get(payload.requestId);
+      if (fn) {
+        pageReqResolvers.delete(payload.requestId);
+        fn(payload.body);
+      }
+    } else if (type === 'SPA_URL_CHANGED' && payload) {
+      handleSpaNavigation(payload);
+    } else if (type === 'DANMAKU_SEG_CAPTURED' && payload) {
+      danmakuManager.ingestCapturedSegment(payload.cid, payload.segmentIndex, payload.base64);
+    } else if (type === 'PLAYURL_UPDATED' && payload) {
+      handleSnapshotUpdate(payload);
+      resolvePlayUrlWaiters();
+    } else if (type === 'OFFICIAL_SUBTITLE_STATUS' && payload) {
+      const cidMatch = currentSnapshot && payload.cid && currentSnapshot.cid && Number(payload.cid) === Number(currentSnapshot.cid);
+      const aidMatch = !payload.aid || !currentSnapshot || !currentSnapshot.aid || Number(payload.aid) === Number(currentSnapshot.aid);
+      const bvidMatch = !payload.bvid || !currentSnapshot || !currentSnapshot.bvid || payload.bvid.toLowerCase() === currentSnapshot.bvid.toLowerCase();
+      diag('WBI_V2', {
+        payloadCid: payload.cid,
+        payloadAid: payload.aid,
+        curCid: currentSnapshot && currentSnapshot.cid,
+        curAid: currentSnapshot && currentSnapshot.aid,
+        matched: Boolean(cidMatch && aidMatch && bvidMatch),
+        count: Array.isArray(payload.officialSubtitles) ? payload.officialSubtitles.length : 0
+      });
+      if (cidMatch && aidMatch && bvidMatch) {
+        currentSnapshot.hasOfficialSubtitles = payload.hasOfficialSubtitles;
+        if (Array.isArray(payload.officialSubtitles)) {
+          currentSnapshot.officialSubtitles = payload.officialSubtitles;
+        }
+        resolveOfficialStatusWaiters();
+        refreshOfficialBanner();
+
+        const usableTrack = pickBestOfficialTrack(currentSnapshot.officialSubtitles || [], { checkDom: true });
+        // Hot-switch: if Qwen ASR already started before wbi/v2 arrived, cancel ASR immediately and switch to free official subtitles!
+        if (isEnabled && !activeOfficialTrack && !forceQwenAsrForVideo && usableTrack) {
+          diag('HOT_SWITCH_OFFICIAL', { track: usableTrack.lan_doc, url: usableTrack.subtitle_url });
+          chrome.runtime.sendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey }).catch(() => {});
+          slicer = null;
+          initPromise = null;
+          initFailedMessage = '';
+          inFlightSlices.clear();
+          slices = [];
+          sliceStates.clear();
+          mergedCues = [];
+          overlay.renderCue(null);
+          scheduleForCurrentTime(true);
+        } else if (resumeOnNextVideoReady && !isEnabled) {
+          resumeOnNextVideoReady = false;
+          toggleEnabled(true);
+        } else {
+          maybeAutoStart();
+        }
+      }
+    }
+  });
+
+  const overlay = new BiliSubtitleOverlay({
+    onToggleEnabled: () => toggleEnabled(),
+    onToggleForceAsr: async (forceAsr) => {
+      forceQwenAsrForVideo = Boolean(forceAsr);
+      activeOfficialTrack = null;
+      officialSourceCues = null;
+      slicer = null;
+      initPromise = null;
+      initFailedMessage = '';
+      inFlightSlices.clear();
+      slices = [];
+      sliceStates.clear();
+      mergedCues = [];
+      overlay.renderCue(null);
+      refreshOfficialBanner();
+      if (isEnabled) {
+        await scheduleForCurrentTime(true);
+      } else {
+        updateUiStatus(
+          forceQwenAsrForVideo
+            ? '已切换为千问 ASR 模式，点击开启即可识别'
+            : '已切回优先复用 B 站自带字幕（0 ASR 费用）'
+        );
+      }
+    },
+    onTargetLanguageChange: async (newLang) => {
+      await updateSettingsPatch({ targetLanguage: newLang });
+      if (isEnabled) {
+        await refreshTranslationsFromCacheOrRun();
+      }
+    },
+    onDisplayModeChange: async (newMode) => {
+      await updateSettingsPatch({ displayMode: newMode });
+      renderActiveCue();
+    },
+    onDanmakuToggle: async (enabledVal) => {
+      await updateSettingsPatch({ danmakuEnabled: Boolean(enabledVal) });
+      danmakuManager.mount(overlay.hostEl, settings);
+      if (settings.danmakuEnabled) {
+        scheduleDanmakuForCurrentTime();
+      }
+    },
+    onDanmakuModeChange: async (dmMode) => {
+      await updateSettingsPatch({ danmakuDisplayMode: dmMode });
+      danmakuManager.mount(overlay.hostEl, settings);
+    },
+    onBottomOffsetChange: async (pct) => {
+      await updateSettingsPatch({ bottomOffsetPercent: pct });
+    },
+    onSliceClick: (idx) => {
+      if (!isEnabled) {
+        isEnabled = true;
+      }
+      ensureSliceReady(idx, { forceRetry: true });
+    },
+    onRetranslate: async () => {
+      if (!currentVideoKey) return;
+      await Cache.clearVideoTranslationCache(currentVideoKey);
+      inFlightSlices.clear();
+      for (const [idx, st] of sliceStates.entries()) {
+        if (st.status === 'ready' || st.status === 'error') {
+          sliceStates.set(idx, { status: 'idle', cues: [] });
+        }
+      }
+      rebuildMergedCues();
+      if (!isEnabled) isEnabled = true;
+      await scheduleForCurrentTime(true);
+    },
+    onExportSrt: () => exportSrtFile(),
+    onClearCache: async () => {
+      if (!currentVideoKey) return;
+      await Cache.clearVideoCache(currentVideoKey);
+      inFlightSlices.clear();
+      sliceStates.clear();
+      mergedCues = [];
+      overlay.renderCue(null);
+      updateUiStatus('已清除当前视频缓存');
+    },
+    onOpenOptions: () => {
+      chrome.runtime.sendMessage({ type: 'OPEN_OPTIONS' }).catch(() => {});
+    },
+    onMounted: () => {
+      refreshOverlayBilling();
+    },
+    onPanelOpen: () => {
+      refreshOverlayBilling();
+    },
+    onCopyDiagLog: async () => {
+      const header = [
+        `URL: ${window.location.href}`,
+        `Key: ${currentVideoKey} | aid=${currentSnapshot && currentSnapshot.aid} | cid=${currentSnapshot && currentSnapshot.cid}`,
+        `BiliCCDom: ${getBilibiliPlayerSubtitleUiState()} | activeOfficial=${activeOfficialTrack ? activeOfficialTrack.lan_doc : 'none'}`,
+        '---'
+      ];
+      const text = header.concat(diagLogs).join('\n');
+      try {
+        await navigator.clipboard.writeText(text);
+        updateUiStatus('✓ 已复制最近诊断日志到剪贴板');
+      } catch {
+        console.log('[BiliQwen DIAG]\n' + text);
+        updateUiStatus('诊断日志已输出到 F12 Console');
+      }
+    }
+  });
+
+  async function loadSettings() {
+    try {
+      const resp = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
+      if (resp && resp.ok && resp.settings) {
+        settings = Config.mergeSettings(resp.settings);
+      }
+    } catch {
+      settings = Config.mergeSettings({});
+    }
+    overlay.applySettings(settings);
+  }
+
+  async function updateSettingsPatch(patch) {
+    settings = Config.mergeSettings(Object.assign({}, settings, patch));
+    overlay.applySettings(settings);
+    try {
+      await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function refreshOverlayBilling() {
+    try {
+      const resp = await chrome.runtime.sendMessage({ type: 'GET_MONTHLY_USAGE' });
+      if (resp && resp.ok && resp.usage) {
+        overlay.setBillingSummary(resp.usage, resp.monthlyBudgetUsd);
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.biliqwen_usage_v1) {
+      refreshOverlayBilling();
+    }
+    if (area === 'local' && changes.biliqwen_settings && changes.biliqwen_settings.newValue) {
+      const prevTransSig = currentSnapshot
+        ? Config.getTranslateCacheSignature(settings, currentSnapshot.title)
+        : '';
+      const prevDmSig = currentSnapshot
+        ? Config.getDanmakuCacheSignature(settings, currentSnapshot.title)
+        : '';
+      settings = Config.mergeSettings(changes.biliqwen_settings.newValue);
+      overlay.applySettings(settings);
+      const nextTransSig = currentSnapshot
+        ? Config.getTranslateCacheSignature(settings, currentSnapshot.title)
+        : '';
+      const nextDmSig = currentSnapshot
+        ? Config.getDanmakuCacheSignature(settings, currentSnapshot.title)
+        : '';
+      danmakuManager.mount(overlay.hostEl, settings);
+      if (isEnabled && prevTransSig && nextTransSig && prevTransSig !== nextTransSig) {
+        refreshTranslationsFromCacheOrRun();
+      }
+      if (settings.danmakuEnabled) {
+        if (prevDmSig && nextDmSig && prevDmSig !== nextDmSig) {
+          danmakuManager.translations.clear();
+          danmakuManager.translatedEvents = [];
+          danmakuManager.processedSlices.clear();
+          danmakuManager.panelCursor = 0;
+        }
+        scheduleDanmakuForCurrentTime();
+      }
+    }
+  });
+
+  function getVideoElement() {
+    const v =
+      document.querySelector('#bilibili-player .bpx-player-video-wrap video') ||
+      document.querySelector('#bilibili-player video') ||
+      document.querySelector('.bpx-player-video-wrap video') ||
+      document.querySelector('video');
+    return v || null;
+  }
+
+  function bindVideoElement() {
+    const v = getVideoElement();
+    if (!v || v === videoEl) return;
+
+    if (videoEl) {
+      videoEl.removeEventListener('timeupdate', onTimeUpdate);
+      videoEl.removeEventListener('seeked', onSeeked);
+      videoEl.removeEventListener('play', onPlay);
+    }
+    videoEl = v;
+    videoEl.addEventListener('timeupdate', onTimeUpdate);
+    videoEl.addEventListener('seeked', onSeeked);
+    videoEl.addEventListener('play', onPlay);
+  }
+
+  function onTimeUpdate() {
+    renderActiveCue();
+    if (videoEl && settings.danmakuEnabled) {
+      danmakuManager.onTimeUpdate(videoEl.currentTime);
+    }
+    const now = Date.now();
+    if (now - lastTickMs < 350) return;
+    lastTickMs = now;
+    if (isEnabled) {
+      scheduleForCurrentTime(false);
+    }
+    if (settings.danmakuEnabled) {
+      scheduleDanmakuForCurrentTime();
+    }
+  }
+
+  function onSeeked() {
+    renderActiveCue();
+    if (videoEl && settings.danmakuEnabled) {
+      danmakuManager.onTimeUpdate(videoEl.currentTime);
+    }
+    if (isEnabled) {
+      scheduleForCurrentTime(true);
+    }
+    if (settings.danmakuEnabled) {
+      scheduleDanmakuForCurrentTime();
+    }
+  }
+
+  function onPlay() {
+    if (isEnabled) {
+      scheduleForCurrentTime(false);
+    }
+  }
+
+  function findCueAtTime(t) {
+    if (!mergedCues.length) return null;
+    let lo = 0;
+    let hi = mergedCues.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const c = mergedCues[mid];
+      if (t < c.start) {
+        hi = mid - 1;
+      } else if (t > c.end) {
+        lo = mid + 1;
+      } else {
+        return c;
+      }
+    }
+    return null;
+  }
+
+  function renderActiveCue() {
+    if (!videoEl || !isEnabled) {
+      overlay.renderCue(null);
+      return;
+    }
+    const cue = findCueAtTime(videoEl.currentTime);
+    overlay.renderCue(cue);
+  }
+
+  function rebuildMergedCues() {
+    const all = [];
+    for (const s of slices) {
+      const st = sliceStates.get(s.index);
+      if (st && st.status === 'ready' && Array.isArray(st.cues)) {
+        for (const c of st.cues) all.push(c);
+      }
+    }
+    all.sort((a, b) => a.start - b.start);
+
+    // Safety dedup for rare near-duplicate overlap cues
+    const deduped = [];
+    for (const c of all) {
+      const prev = deduped[deduped.length - 1];
+      if (prev) {
+        const overlap = Math.min(prev.end, c.end) - Math.max(prev.start, c.start);
+        const minDur = Math.max(0.2, Math.min(prev.end - prev.start, c.end - c.start));
+        if (overlap / minDur > 0.65 && (prev.text === c.text || prev.text.includes(c.text) || c.text.includes(prev.text))) {
+          if (c.text.length > prev.text.length) {
+            deduped[deduped.length - 1] = c;
+          }
+          continue;
+        }
+        if (prev.end > c.start) {
+          prev.end = Math.max(prev.start + 0.1, c.start - 0.02);
+        }
+      }
+      deduped.push(Object.assign({}, c));
+    }
+
+    mergedCues = deduped;
+    renderActiveCue();
+  }
+
+  function findSliceIndexAtTime(t) {
+    if (!slices.length) return 0;
+    for (let i = 0; i < slices.length; i++) {
+      if (t < slices[i].nomEnd || slices[i].isLast) return i;
+    }
+    return slices.length - 1;
+  }
+
+  function updateUiStatus(customText, isError = false) {
+    let busyCount = 0;
+    let activeDesc = '';
+    for (const [idx, st] of sliceStates.entries()) {
+      if (st.status === 'slicing' || st.status === 'asr' || st.status === 'translating') {
+        busyCount++;
+        const labelMap = {
+          slicing: '切片提取音频中',
+          asr: '千问 ASR 识别中',
+          translating: '批量翻译中'
+        };
+        if (!activeDesc) {
+          activeDesc = `切片 ${idx + 1}/${slices.length} · ${labelMap[st.status]}...`;
+        }
+      }
+    }
+
+    let text = customText;
+    if (!text) {
+      if (!isEnabled) {
+        text = '待机中：点击下方按钮按需切片识别并翻译';
+      } else if (activeDesc) {
+        text = activeDesc;
+      } else {
+        const curSt = sliceStates.get(currentSliceIndex);
+        if (curSt && curSt.status === 'ready') {
+          const nextIdx = currentSliceIndex + 1;
+          const nextSt = sliceStates.get(nextIdx);
+          if (nextIdx < slices.length && (!nextSt || nextSt.status === 'idle')) {
+            text = `切片 ${currentSliceIndex + 1} 已就绪（快播完前 ${settings.prefetchLeadSeconds}s 自动预加载下一片）`;
+          } else if (nextIdx < slices.length && nextSt && nextSt.status === 'ready') {
+            text = `切片 ${currentSliceIndex + 1} 播放中 · 切片 ${nextIdx + 1} 已预加载完成 ✓`;
+          } else {
+            text = `切片 ${currentSliceIndex + 1}/${slices.length} 已就绪 ✓`;
+          }
+        } else if (curSt && curSt.status === 'error') {
+          text = `切片 ${currentSliceIndex + 1} 失败：${curSt.error}`;
+          isError = true;
+        } else {
+          text = '正在准备音频切片索引...';
+        }
+      }
+    }
+
+    let pillLabel = 'AI字幕';
+    if (isError) pillLabel = 'AI字幕·出错';
+    else if (busyCount > 0) pillLabel = `识别/翻译中`;
+    else if (isEnabled) pillLabel = 'AI字幕 ✓';
+
+    overlay.setStatus({
+      enabled: isEnabled,
+      busy: busyCount > 0,
+      error: isError,
+      text,
+      pillLabel
+    });
+    overlay.renderSlices(slices, sliceStates, currentSliceIndex);
+  }
+
+  function isSubtitleUrlValidForSnapshot(subtitleUrl, snap) {
+    const urlStr = String(subtitleUrl || '');
+    if (!urlStr) return false;
+    const m = urlStr.match(/\/bfs\/ai_subtitle\/prod\/(\d+)/i);
+    if (m && snap) {
+      const digits = m[1];
+      if (snap.aid && !digits.startsWith(String(snap.aid))) return false;
+      if (snap.cid && !digits.includes(String(snap.cid))) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Ground-truth check on Bilibili's own player control bar:
+   * When Bilibili renders a video with NO subtitles, `.bpx-player-ctrl-subtitle` is absent or display:none.
+   */
+  function getBilibiliPlayerSubtitleUiState() {
+    const bar =
+      document.querySelector('#bilibili-player .bpx-player-ctrl-bottom') ||
+      document.querySelector('.bpx-player-ctrl-bottom');
+    if (!bar) return 'unknown';
+    const ccBtn =
+      document.querySelector('#bilibili-player .bpx-player-ctrl-subtitle') ||
+      document.querySelector('.bpx-player-ctrl-subtitle');
+    if (!ccBtn) return 'none';
+    const style = window.getComputedStyle(ccBtn);
+    if (style.display === 'none' || style.visibility === 'hidden') return 'none';
+    const rect = ccBtn.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return 'none';
+    return 'visible';
+  }
+
+  function pickBestOfficialTrack(tracks, opts = {}) {
+    if (!Array.isArray(tracks) || tracks.length === 0) return null;
+    if (forceQwenAsrForVideo || settings.preferOfficialSubtitles === false) return null;
+
+    if (opts.checkDom && getBilibiliPlayerSubtitleUiState() === 'none') {
+      return null;
+    }
+
+    const allowAi = settings.useBilibiliAiSubtitles !== false;
+    const candidates = tracks.filter(
+      (t) =>
+        t &&
+        t.subtitle_url &&
+        (allowAi || !t.isAi) &&
+        isSubtitleUrlValidForSnapshot(t.subtitle_url, currentSnapshot)
+    );
+    if (candidates.length === 0) return null;
+
+    const wantLang = (settings.asrLanguage || 'zh').toLowerCase();
+    const scoreTrack = (t) => {
+      let score = t.isAi ? 10 : 100; // Prefer human-authored subtitles strongly over Bilibili auto-AI
+      const lan = String(t.lan || '').toLowerCase();
+      if (wantLang !== 'auto') {
+        if (lan === wantLang || lan.startsWith(`${wantLang}-`) || lan === `ai-${wantLang}`) {
+          score += 50;
+        }
+      } else if (lan.includes('zh')) {
+        score += 20;
+      }
+      return score;
+    };
+
+    const sorted = candidates.slice().sort((a, b) => scoreTrack(b) - scoreTrack(a));
+    return sorted[0];
+  }
+
+  function refreshOfficialBanner() {
+    const rawTracks = (currentSnapshot && currentSnapshot.officialSubtitles) || [];
+    const validTracks = rawTracks.filter((t) => isSubtitleUrlValidForSnapshot(t && t.subtitle_url, currentSnapshot));
+    const domState = getBilibiliPlayerSubtitleUiState();
+    const hasAny = validTracks.length > 0 && domState !== 'none';
+    const best = hasAny ? pickBestOfficialTrack(validTracks) : null;
+    const firstTrack = activeOfficialTrack || best || (hasAny ? validTracks[0] : null);
+    overlay.setOfficialSubtitleHint({
+      hasOfficial: hasAny,
+      usableOfficial: Boolean(best || activeOfficialTrack),
+      usingOfficial: Boolean(activeOfficialTrack),
+      forcedAsr: Boolean(forceQwenAsrForVideo),
+      track: firstTrack
+    });
+  }
+
+  function getActiveSourceSignature() {
+    if (activeOfficialTrack) {
+      return `official_${activeOfficialTrack.id || activeOfficialTrack.lan}_${settings.firstSliceSeconds}_${settings.sliceSeconds}`;
+    }
+    return Config.getAsrCacheSignature(settings);
+  }
+
+  function normalizeSubtitleBody(body) {
+    if (!Array.isArray(body)) return [];
+    return body
+      .map((item) => ({
+        start: Number(item.from) || 0,
+        end: Math.max(Number(item.to) || 0, (Number(item.from) || 0) + 0.2),
+        text: String(item.content || '').trim()
+      }))
+      .filter((c) => c.text.length > 0)
+      .sort((a, b) => a.start - b.start);
+  }
+
+  async function fetchOfficialSubtitleCues(subtitleUrl) {
+    const url = String(subtitleUrl || '').startsWith('//')
+      ? `https:${subtitleUrl}`
+      : String(subtitleUrl || '');
+    if (!url) throw new Error('自带字幕链接为空');
+
+    // Tier 1: Page MAIN-world captured cache or in-page fetch (exact Bilibili Origin + Referer)
+    const bridgeBody = await requestSubtitleBodyFromBridge(url);
+    const bridgeCues = normalizeSubtitleBody(bridgeBody);
+    if (bridgeCues.length > 0) return bridgeCues;
+
+    // Tier 2: Content-script direct fetch
+    try {
+      const res = await fetch(url, { method: 'GET', credentials: 'omit' });
+      if (res.ok) {
+        const json = await res.json();
+        const cues = normalizeSubtitleBody(json && json.body);
+        if (cues.length > 0) return cues;
+      }
+    } catch {
+      // Fall through to SW fetch
+    }
+
+    // Tier 3: Background service worker fetch with DNR Referer rule
+    const resp = await chrome.runtime.sendMessage({
+      type: 'FETCH_OFFICIAL_SUBTITLE',
+      url
+    });
+    if (resp && resp.ok && Array.isArray(resp.cues) && resp.cues.length > 0) {
+      return resp.cues;
+    }
+    throw new Error((resp && resp.error) || '拉取 B 站自带字幕 JSON 失败或内容为空');
+  }
+
+  function ensureSlicerInitialized() {
+    if ((slicer || officialSourceCues) && slices.length > 0) {
+      return Promise.resolve(true);
+    }
+    if (initPromise) return initPromise;
+
+    const mySession = sessionId;
+    initFailedMessage = '';
+    initPromise = (async () => {
+      const prevCid = currentSnapshot ? Number(currentSnapshot.cid) || 0 : 0;
+      const prevOfficialSubs =
+        currentSnapshot && Array.isArray(currentSnapshot.officialSubtitles)
+          ? currentSnapshot.officialSubtitles
+          : [];
+      const prevHasOfficial = currentSnapshot ? currentSnapshot.hasOfficialSubtitles : null;
+
+      const snap = (await requestPageInfo()) || currentSnapshot;
+      if (mySession !== sessionId) return false;
+      if (snap) {
+        // Never lose previously captured official subtitle tracks ONLY when it is the exact same cid
+        const sameCid = prevCid > 0 && Number(snap.cid) === prevCid;
+        if (sameCid && (!snap.officialSubtitles || snap.officialSubtitles.length === 0) && prevOfficialSubs.length > 0) {
+          snap.officialSubtitles = prevOfficialSubs;
+          snap.hasOfficialSubtitles = true;
+        } else if (sameCid && snap.hasOfficialSubtitles === null && prevHasOfficial !== null) {
+          snap.hasOfficialSubtitles = prevHasOfficial;
+        }
+        currentSnapshot = snap;
+      }
+
+      const fallbackDur =
+        (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0) ||
+        (currentSnapshot && currentSnapshot.duration) ||
+        0;
+
+      // 1. Prefer Bilibili's own official/built-in subtitles ONLY from trusted /x/player/wbi/v2 matching this exact cid!
+      // (Never call deprecated /x/player/v2 without WBI, which is infamous for returning random other videos' subtitles!)
+      if (currentSnapshot && !forceQwenAsrForVideo && settings.preferOfficialSubtitles !== false) {
+        if (currentSnapshot.hasOfficialSubtitles === null && (!currentSnapshot.officialSubtitles || currentSnapshot.officialSubtitles.length === 0)) {
+          updateUiStatus('正在检测 B 站自带字幕...');
+          await waitForOfficialSubtitleStatus(mySession, 2500);
+          if (mySession !== sessionId) return false;
+          const freshSnap = await requestPageInfo();
+          if (mySession !== sessionId) return false;
+          if (freshSnap && Number(freshSnap.cid) === Number(currentSnapshot.cid)) {
+            if (freshSnap.officialSubtitles && freshSnap.officialSubtitles.length > 0) {
+              currentSnapshot.officialSubtitles = freshSnap.officialSubtitles;
+              currentSnapshot.hasOfficialSubtitles = true;
+            } else if (freshSnap.hasOfficialSubtitles === false) {
+              currentSnapshot.hasOfficialSubtitles = false;
+            }
+          }
+        }
+
+        const tracks = Array.isArray(currentSnapshot.officialSubtitles) ? currentSnapshot.officialSubtitles : [];
+        let bestTrack = pickBestOfficialTrack(tracks);
+
+        // Cross-check against Bilibili's own player CC button DOM (ground truth against backend cache pollution!)
+        if (bestTrack && getBilibiliPlayerSubtitleUiState() === 'none') {
+          await new Promise((r) => setTimeout(r, 400));
+          if (mySession !== sessionId) return false;
+          if (getBilibiliPlayerSubtitleUiState() === 'none') {
+            diag('OFFICIAL_REJECT_NO_CC_BTN', {
+              bvid: currentSnapshot.bvid,
+              cid: currentSnapshot.cid,
+              track: bestTrack.lan_doc,
+              url: bestTrack.subtitle_url
+            });
+            currentSnapshot.officialSubtitles = [];
+            currentSnapshot.hasOfficialSubtitles = false;
+            bestTrack = null;
+          }
+        }
+
+        if (bestTrack) {
+          diag('OFFICIAL_USE', {
+            bvid: currentSnapshot.bvid,
+            aid: currentSnapshot.aid,
+            cid: currentSnapshot.cid,
+            track: bestTrack.lan_doc,
+            url: bestTrack.subtitle_url.slice(0, 90)
+          });
+          updateUiStatus(`正在免费拉取 B 站${bestTrack.lan_doc || '自带字幕'}...`);
+          // Do NOT silently fall back to paid Qwen ASR when official track exists!
+          const officialCues = await fetchOfficialSubtitleCues(bestTrack.subtitle_url);
+          if (mySession !== sessionId) return false;
+          activeOfficialTrack = bestTrack;
+          officialSourceCues = officialCues;
+          const lastEnd = officialCues[officialCues.length - 1].end || 0;
+          const totalDur = Math.max(fallbackDur, lastEnd);
+          slices = buildSlicePlan(totalDur, settings);
+          refreshOfficialBanner();
+          await hydrateCachedSlices();
+          return true;
+        }
+      }
+
+      // 2. Fallback to Qwen ASR audio slicing (only when video genuinely has no usable official track or user forced ASR)
+      activeOfficialTrack = null;
+      officialSourceCues = null;
+      refreshOfficialBanner();
+
+      if (!currentSnapshot || ((!currentSnapshot.audioStreams || !currentSnapshot.audioStreams.length) && !currentSnapshot.durlFallback)) {
+        updateUiStatus('正在等待当前视频音频流就绪...');
+        await waitForPlayUrlReady(mySession, 3000);
+        if (mySession !== sessionId) return false;
+        const freshPlaySnap = await requestPageInfo();
+        if (mySession !== sessionId) return false;
+        if (freshPlaySnap && ((freshPlaySnap.audioStreams && freshPlaySnap.audioStreams.length) || freshPlaySnap.durlFallback)) {
+          currentSnapshot = Object.assign({}, currentSnapshot, freshPlaySnap);
+        }
+      }
+
+      if (!currentSnapshot || ((!currentSnapshot.audioStreams || !currentSnapshot.audioStreams.length) && !currentSnapshot.durlFallback)) {
+        throw new Error('暂未获取到当前视频的音频流，请稍等播放器加载完成或刷新页面。');
+      }
+
+      diag('ASR_INIT', {
+        bvid: currentSnapshot.bvid,
+        aid: currentSnapshot.aid,
+        cid: currentSnapshot.cid,
+        title: currentSnapshot.title,
+        ccDom: getBilibiliPlayerSubtitleUiState()
+      });
+
+      slicer = new BiliAudioSlicer(
+        currentSnapshot.audioStreams,
+        currentSnapshot.durlFallback,
+        fallbackDur
+      );
+
+      const initInfo = await slicer.initialize();
+      if (mySession !== sessionId) return false;
+      const totalDur = Math.max(initInfo.totalDuration || 0, fallbackDur || 0);
+      if (totalDur <= 0) {
+        throw new Error('无法确定视频时长，请等待视频加载。');
+      }
+
+      slices = buildSlicePlan(totalDur, settings);
+      await hydrateCachedSlices();
+      return true;
+    })()
+      .catch((err) => {
+        initFailedMessage = err && err.message ? err.message : String(err);
+        throw err;
+      })
+      .finally(() => {
+        initPromise = null;
+      });
+
+    return initPromise;
+  }
+
+  async function hydrateCachedSlices() {
+    if (!currentVideoKey || !currentSnapshot || !slices.length) return;
+    const sourceSig = getActiveSourceSignature();
+    const transSig = Config.getTranslateCacheSignature(settings, currentSnapshot.title);
+
+    for (const s of slices) {
+      const trKey = Cache.makeTransKey(currentVideoKey, sourceSig, transSig, s.index);
+      const cached = await Cache.getTransSlice(trKey);
+      if (cached && Array.isArray(cached.cues)) {
+        sliceStates.set(s.index, { status: 'ready', cues: cached.cues });
+      }
+    }
+    rebuildMergedCues();
+    overlay.renderSlices(slices, sliceStates, currentSliceIndex);
+  }
+
+  async function refreshTranslationsFromCacheOrRun() {
+    if (!slices.length) return;
+    inFlightSlices.clear();
+    sliceStates.clear();
+    await hydrateCachedSlices();
+    await scheduleForCurrentTime(true);
+  }
+
+  async function ensureSliceReady(sliceIndex, opts = {}) {
+    if (sliceIndex < 0 || sliceIndex >= slices.length) return;
+    const mySession = sessionId;
+
+    // SYNCHRONOUS in-flight lock BEFORE any await!
+    // Prevents concurrent timeupdate/play/seeked events from launching duplicate ASR jobs
+    // that abort each other and oscillate "切片 -> ASR -> 切片 -> ASR".
+    if (inFlightSlices.has(sliceIndex)) {
+      return;
+    }
+
+    const existing = sliceStates.get(sliceIndex);
+    if (existing) {
+      if (existing.status === 'ready') return;
+      if (existing.status === 'slicing' || existing.status === 'asr' || existing.status === 'translating') {
+        return;
+      }
+      if (existing.status === 'error' && !opts.forceRetry) {
+        return;
+      }
+    }
+
+    const usingOfficial = Boolean(activeOfficialTrack && Array.isArray(officialSourceCues));
+    if (!usingOfficial && (!settings.dashscopeApiKey || !settings.dashscopeApiKey.trim())) {
+      const msg = '本视频无自带字幕，请先点击「⚙ 设置」填写阿里云百炼 API Key';
+      sliceStates.set(sliceIndex, { status: 'error', error: msg });
+      updateUiStatus(msg, true);
+      overlay.togglePanel(true);
+      return;
+    }
+
+    const tCfg = Config.getEffectiveTranslateConfig(settings);
+    if (!tCfg.apiKey) {
+      const msg = '请先点击「⚙ 设置」填写翻译 API Key';
+      sliceStates.set(sliceIndex, { status: 'error', error: msg });
+      updateUiStatus(msg, true);
+      overlay.togglePanel(true);
+      return;
+    }
+
+    const myRunToken = ++sliceRunSeq;
+    inFlightSlices.set(sliceIndex, myRunToken);
+    const isStillOwner = () => mySession === sessionId && inFlightSlices.get(sliceIndex) === myRunToken;
+
+    const slice = slices[sliceIndex];
+    const sourceSig = getActiveSourceSignature();
+    const transSig = Config.getTranslateCacheSignature(settings, currentSnapshot.title);
+    const asrKey = Cache.makeAsrKey(currentVideoKey, sourceSig, sliceIndex);
+    const transKey = Cache.makeTransKey(currentVideoKey, sourceSig, transSig, sliceIndex);
+
+    try {
+      // 1. Check full translation cache
+      const cachedTrans = await Cache.getTransSlice(transKey);
+      if (!isStillOwner()) return;
+      if (cachedTrans && Array.isArray(cachedTrans.cues)) {
+        sliceStates.set(sliceIndex, { status: 'ready', cues: cachedTrans.cues });
+        rebuildMergedCues();
+        updateUiStatus();
+        return;
+      }
+
+      // 2. Get source cues: Official Bilibili subtitles (0 ASR cost) OR cached ASR OR fresh Qwen ASR
+      let rawCues = null;
+      if (usingOfficial) {
+        rawCues = officialSourceCues.filter((c) => {
+          const mid = (c.start + c.end) / 2;
+          if (slice.isLast) {
+            return mid >= slice.nomStart && mid <= slice.nomEnd + 2;
+          }
+          return mid >= slice.nomStart && mid < slice.nomEnd;
+        });
+      } else {
+        const cachedAsr = await Cache.getAsrSlice(asrKey);
+        if (!isStillOwner()) return;
+
+        if (cachedAsr && Array.isArray(cachedAsr.cues)) {
+          rawCues = cachedAsr.cues;
+        } else {
+          // Extract audio slice WAV in browser
+          sliceStates.set(sliceIndex, { status: 'slicing' });
+          updateUiStatus();
+          diag('SLICE_START', { sliceIndex, nomStart: slice.nomStart, nomEnd: slice.nomEnd });
+
+          const wavObj = await slicer.extractSliceWavBase64(slice, settings.sliceOverlapSeconds);
+          if (!isStillOwner()) return;
+
+          if (wavObj.isSilent) {
+            rawCues = [];
+          } else {
+            // Upload & transcribe via background service worker
+            sliceStates.set(sliceIndex, { status: 'asr' });
+            updateUiStatus();
+
+            const asrResp = await chrome.runtime.sendMessage({
+              type: 'RUN_SLICE_ASR',
+              sessionKey: currentVideoKey,
+              sliceIndex,
+              wavBase64: wavObj.wavBase64,
+              wavStartSec: wavObj.wavStartSec,
+              wavDurationSec: wavObj.wavDurationSec,
+              filename: `${currentSnapshot.bvid || 'bili'}_${currentSnapshot.cid || '0'}_s${sliceIndex}.wav`
+            });
+
+            if (!isStillOwner()) return;
+            if (!asrResp || !asrResp.ok) {
+              if (asrResp && asrResp.aborted) {
+                sliceStates.set(sliceIndex, { status: 'idle' });
+                updateUiStatus();
+                return;
+              }
+              throw new Error((asrResp && asrResp.error) || '百炼 ASR 识别失败');
+            }
+
+            // Midpoint ownership rule: keeps complete sentences without boundary chops or duplicates!
+            refreshOverlayBilling();
+            rawCues = (asrResp.sentences || []).filter((c) => {
+              const mid = (c.start + c.end) / 2;
+              if (slice.isLast) {
+                return mid >= slice.nomStart && mid <= slice.nomEnd + 2;
+              }
+              return mid >= slice.nomStart && mid < slice.nomEnd;
+            });
+          }
+
+          await Cache.putAsrSlice({
+            key: asrKey,
+            videoKey: currentVideoKey,
+            sliceIndex,
+            nomStart: slice.nomStart,
+            nomEnd: slice.nomEnd,
+            cues: rawCues
+          });
+        }
+      }
+
+      if (!isStillOwner()) return;
+
+      // 3. Batch translate via background service worker
+      if (rawCues.length === 0) {
+        sliceStates.set(sliceIndex, { status: 'ready', cues: [] });
+        await Cache.putTransSlice({
+          key: transKey,
+          videoKey: currentVideoKey,
+          sliceIndex,
+          cues: []
+        });
+        rebuildMergedCues();
+        updateUiStatus();
+        return;
+      }
+
+      sliceStates.set(sliceIndex, { status: 'translating' });
+      updateUiStatus();
+
+      // Provide previous slice's tail translated lines as context if available
+      let initialContext = [];
+      const prevState = sliceStates.get(sliceIndex - 1);
+      if (prevState && prevState.status === 'ready' && Array.isArray(prevState.cues)) {
+        const ctxN = Math.max(0, Number(settings.contextLines) || 4);
+        if (ctxN > 0) initialContext = prevState.cues.slice(-ctxN);
+      }
+
+      const trResp = await chrome.runtime.sendMessage({
+        type: 'RUN_TRANSLATE_SLICE',
+        sessionKey: currentVideoKey,
+        sliceIndex,
+        cues: rawCues,
+        initialContext,
+        videoMeta: {
+          title: currentSnapshot.title || '',
+          desc: currentSnapshot.desc || '',
+          owner: currentSnapshot.owner || ''
+        }
+      });
+
+      if (!isStillOwner()) return;
+      if (!trResp || !trResp.ok) {
+        if (trResp && trResp.aborted) {
+          sliceStates.set(sliceIndex, { status: 'idle' });
+          updateUiStatus();
+          return;
+        }
+        throw new Error((trResp && trResp.error) || '大模型翻译失败');
+      }
+
+      const translatedCues = trResp.cues || [];
+      sliceStates.set(sliceIndex, { status: 'ready', cues: translatedCues });
+      await Cache.putTransSlice({
+        key: transKey,
+        videoKey: currentVideoKey,
+        sliceIndex,
+        cues: translatedCues
+      });
+
+      rebuildMergedCues();
+      updateUiStatus();
+      refreshOverlayBilling();
+      if (settings.danmakuEnabled) {
+        ensureDanmakuSliceReady(sliceIndex, rawCues);
+      }
+    } catch (err) {
+      if (!isStillOwner()) return;
+      const errMsg = err && err.message ? err.message : String(err);
+      console.error(`[BiliQwen] 切片 ${sliceIndex} 处理失败:`, err);
+      sliceStates.set(sliceIndex, { status: 'error', error: errMsg });
+      updateUiStatus(`切片 ${sliceIndex + 1} 失败：${errMsg}`, true);
+    } finally {
+      if (inFlightSlices.get(sliceIndex) === myRunToken) {
+        inFlightSlices.delete(sliceIndex);
+      }
+    }
+  }
+
+  async function ensureDanmakuSliceReady(sliceIndex, subtitleContextOverride) {
+    if (!settings.danmakuEnabled || !currentSnapshot || !currentSnapshot.cid) return;
+    const mySession = sessionId;
+
+    // Build virtual slice plan if ASR isn't started yet
+    let targetSlices = slices;
+    if (!targetSlices.length) {
+      const dur =
+        (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0) ||
+        currentSnapshot.duration ||
+        600;
+      targetSlices = buildSlicePlan(dur, settings);
+    }
+    if (sliceIndex < 0 || sliceIndex >= targetSlices.length) return;
+    if (danmakuManager.processedSlices.has(sliceIndex) || danmakuManager.inflightSlices.has(sliceIndex)) {
+      return;
+    }
+
+    const tCfg = Config.getEffectiveTranslateConfig(settings, settings.danmakuCustomModel);
+    if (!tCfg.apiKey) return;
+
+    danmakuManager.inflightSlices.add(sliceIndex);
+    const slice = targetSlices[sliceIndex];
+    const dmSig = Config.getDanmakuCacheSignature(settings, currentSnapshot.title);
+    const dmKey = Cache.makeDanmakuKey(currentVideoKey, dmSig, sliceIndex);
+
+    try {
+      const rawDanmakus = await danmakuManager.getDanmakusInRange(
+        slice.nomStart,
+        slice.nomEnd,
+        requestDanmakuSegFromBridge
+      );
+      if (mySession !== sessionId) return;
+
+      const { selectedEvents, llmItems } = danmakuManager.selectCandidatesForSlice(
+        rawDanmakus,
+        settings,
+        {
+          title: currentSnapshot.title || '',
+          desc: currentSnapshot.desc || '',
+          owner: currentSnapshot.owner || ''
+        }
+      );
+
+      // Check IndexedDB cache for translated danmaku dict
+      const cached = await Cache.getDanmakuSlice(dmKey);
+      if (mySession !== sessionId) return;
+
+      if (cached && cached.dict) {
+        danmakuManager.applyTranslations(cached.dict, selectedEvents);
+        danmakuManager.processedSlices.add(sliceIndex);
+        return;
+      }
+
+      if (llmItems.length === 0) {
+        danmakuManager.applyTranslations({}, selectedEvents);
+        danmakuManager.processedSlices.add(sliceIndex);
+        return;
+      }
+
+      // Attach ASR subtitles from this slice as context so the LLM gets every joke!
+      let subCtx = Array.isArray(subtitleContextOverride) ? subtitleContextOverride : null;
+      if (!subCtx) {
+        const st = sliceStates.get(sliceIndex);
+        if (st && st.status === 'ready' && Array.isArray(st.cues)) {
+          subCtx = st.cues;
+        }
+      }
+
+      const resp = await chrome.runtime.sendMessage({
+        type: 'RUN_TRANSLATE_DANMAKU',
+        sessionKey: currentVideoKey,
+        sliceIndex,
+        items: llmItems,
+        subtitleContext: subCtx || [],
+        videoMeta: {
+          title: currentSnapshot.title || '',
+          desc: currentSnapshot.desc || '',
+          owner: currentSnapshot.owner || ''
+        }
+      });
+
+      if (mySession !== sessionId) return;
+      if (resp && resp.ok && resp.dict) {
+        danmakuManager.applyTranslations(resp.dict, selectedEvents);
+        danmakuManager.processedSlices.add(sliceIndex);
+        await Cache.putDanmakuSlice({
+          key: dmKey,
+          videoKey: currentVideoKey,
+          sliceIndex,
+          dict: resp.dict
+        });
+        refreshOverlayBilling();
+      }
+    } catch (err) {
+      console.warn(`[BiliQwen] 弹幕切片 ${sliceIndex} 翻译失败:`, err);
+    } finally {
+      danmakuManager.inflightSlices.delete(sliceIndex);
+    }
+  }
+
+  function scheduleDanmakuForCurrentTime() {
+    if (!settings.danmakuEnabled || !currentSnapshot || !currentSnapshot.cid) return;
+    const dur =
+      (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0) ||
+      currentSnapshot.duration ||
+      600;
+    const targetSlices = slices.length ? slices : buildSlicePlan(dur, settings);
+    if (!targetSlices.length) return;
+
+    const t = videoEl ? videoEl.currentTime : 0;
+    let idx = 0;
+    for (let i = 0; i < targetSlices.length; i++) {
+      if (t < targetSlices[i].nomEnd || targetSlices[i].isLast) {
+        idx = i;
+        break;
+      }
+    }
+
+    // If AI subtitles are actively generating this slice, wait until ASR finishes so danmaku gets subtitle context
+    const subSt = sliceStates.get(idx);
+    const waitingForSubAsr = isEnabled && subSt && (subSt.status === 'slicing' || subSt.status === 'asr');
+    if (!waitingForSubAsr) {
+      ensureDanmakuSliceReady(idx);
+    }
+
+    const leadSec = Math.max(10, Math.min(120, Number(settings.prefetchLeadSeconds) || 50));
+    const curSlice = targetSlices[idx];
+    if (curSlice && curSlice.nomEnd - t <= leadSec && idx + 1 < targetSlices.length) {
+      const nextSubSt = sliceStates.get(idx + 1);
+      const nextWaitingAsr = isEnabled && nextSubSt && (nextSubSt.status === 'slicing' || nextSubSt.status === 'asr');
+      if (!nextWaitingAsr) {
+        ensureDanmakuSliceReady(idx + 1);
+      }
+    }
+  }
+
+  async function scheduleForCurrentTime(forceInit) {
+    if (!isEnabled) return;
+    if (initFailedMessage && !forceInit) return; // Prevent 350ms infinite retry loop on init error
+    try {
+      if (forceInit || !slices.length) {
+        if (!initPromise) {
+          updateUiStatus('正在准备字幕来源与切片索引...');
+        }
+        const ok = await ensureSlicerInitialized();
+        if (!ok) return;
+      }
+    } catch (err) {
+      updateUiStatus(err.message || String(err), true);
+      return;
+    }
+
+    // During the first ~1.2s after SPA video switch, Bilibili's reused <video> may still hold the OLD video's currentTime!
+    const rawT = videoEl ? videoEl.currentTime : 0;
+    const t = Date.now() - spaSwitchedAtMs < 1500 && rawT > 15 ? 0 : rawT;
+    const idx = findSliceIndexAtTime(t);
+    const prevIdx = currentSliceIndex;
+    currentSliceIndex = idx;
+
+    const curSlice = slices[idx];
+    if (!curSlice) return;
+
+    const curSt = sliceStates.get(idx);
+    if (!curSt || curSt.status === 'idle') {
+      ensureSliceReady(idx);
+    }
+
+    // Lazy prefetch: ONLY fetch the next slice when approaching the end of current slice!
+    const leadSec = Math.max(10, Math.min(120, Number(settings.prefetchLeadSeconds) || 50));
+    const remaining = curSlice.nomEnd - t;
+    if (remaining <= leadSec && idx + 1 < slices.length) {
+      const nextSt = sliceStates.get(idx + 1);
+      if (!nextSt || nextSt.status === 'idle') {
+        ensureSliceReady(idx + 1);
+      }
+    }
+
+    if (prevIdx !== currentSliceIndex) {
+      updateUiStatus();
+    }
+  }
+
+  async function toggleEnabled(forceVal) {
+    const next = typeof forceVal === 'boolean' ? forceVal : !isEnabled;
+    isEnabled = next;
+
+    if (!isEnabled) {
+      initPromise = null;
+      initFailedMessage = '';
+      inFlightSlices.clear();
+      resumeOnNextVideoReady = false;
+      chrome.runtime.sendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey }).catch(() => {});
+      overlay.renderCue(null);
+      updateUiStatus('已暂停 AI 字幕调度');
+      return;
+    }
+
+    initFailedMessage = '';
+
+    const tCfg = Config.getEffectiveTranslateConfig(settings);
+    const hasAsrKey = Boolean(settings.dashscopeApiKey && settings.dashscopeApiKey.trim());
+    const hasOfficialNow = Boolean(
+      currentSnapshot &&
+      pickBestOfficialTrack(currentSnapshot.officialSubtitles || [])
+    );
+    if (!tCfg.apiKey && !hasAsrKey) {
+      isEnabled = false;
+      overlay.togglePanel(true);
+      updateUiStatus('尚未配置 API Key，请点击「⚙ 设置」填写', true);
+      return;
+    }
+    if (!hasAsrKey && !hasOfficialNow && !settings.preferOfficialSubtitles) {
+      isEnabled = false;
+      overlay.togglePanel(true);
+      updateUiStatus('尚未配置百炼 API Key，请点击「⚙ 设置」填写', true);
+      return;
+    }
+
+    bindVideoElement();
+    await scheduleForCurrentTime(true);
+  }
+
+  function formatSrtTime(sec) {
+    const msTotal = Math.max(0, Math.round((Number(sec) || 0) * 1000));
+    const h = Math.floor(msTotal / 3600000);
+    const m = Math.floor((msTotal % 3600000) / 60000);
+    const s = Math.floor((msTotal % 60000) / 1000);
+    const ms = msTotal % 1000;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+  }
+
+  function exportSrtFile() {
+    if (!mergedCues.length) {
+      updateUiStatus('当前暂无可导出的已生成字幕');
+      return;
+    }
+    const mode = settings.displayMode || 'bilingual_trans_top';
+    const blocks = mergedCues.map((c, i) => {
+      let body = '';
+      if (mode === 'trans_only') body = c.trans || c.text;
+      else if (mode === 'orig_only') body = c.text;
+      else if (mode === 'bilingual_orig_top') body = `${c.text}\n${c.trans || ''}`.trim();
+      else body = `${c.trans || ''}\n${c.text}`.trim();
+      return `${i + 1}\n${formatSrtTime(c.start)} --> ${formatSrtTime(c.end)}\n${body}`;
+    });
+    const srtContent = '\ufeff' + blocks.join('\n\n') + '\n';
+    const blob = new Blob([srtContent], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeTitle = ((currentSnapshot && currentSnapshot.title) || 'bilibili_subtitles')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .slice(0, 60);
+    a.href = url;
+    a.download = `${safeTitle}_${settings.targetLanguage || 'trans'}.srt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function maybeAutoStart() {
+    if (!settings.autoStartWhenNoSubtitle || isEnabled) return;
+    if (!settings.dashscopeApiKey || !settings.dashscopeApiKey.trim()) return;
+    if (!currentVideoKey || autoStartAttemptedForVideo === currentVideoKey) return;
+    if (currentSnapshot && currentSnapshot.hasOfficialSubtitles === false) {
+      autoStartAttemptedForVideo = currentVideoKey;
+      toggleEnabled(true);
+    }
+  }
+
+  function extractLiveBvidFromLocation() {
+    const m = window.location.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
+    if (m) return m[1];
+    const qBv = new URLSearchParams(window.location.search).get('bvid');
+    if (qBv && /^BV[a-zA-Z0-9]+$/i.test(qBv)) return qBv;
+    return '';
+  }
+
+  function getRouteKeyFromLocation() {
+    const p = new URLSearchParams(window.location.search).get('p') || '1';
+    const bv = extractLiveBvidFromLocation();
+    if (bv) return `${bv.toLowerCase()}::p=${p}`;
+    const m = window.location.pathname.match(/\/(bangumi\/play\/(?:ep|ss)\d+)/i);
+    return `${m ? m[1].toLowerCase() : window.location.pathname.toLowerCase()}::p=${p}`;
+  }
+
+  function clearSpaTimers() {
+    while (spaTimers.length) {
+      clearTimeout(spaTimers.pop());
+    }
+  }
+
+  function resetVideoRuntimeState({ keepResumeFlag = false, newVideoKey = '', newCid = 0 } = {}) {
+    clearSpaTimers();
+    if (currentVideoKey) {
+      chrome.runtime.sendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey }).catch(() => {});
+    }
+    const wasActive = isEnabled || resumeOnNextVideoReady;
+    sessionId++;
+    currentVideoKey = newVideoKey;
+    slicer = null;
+    activeOfficialTrack = null;
+    officialSourceCues = null;
+    forceQwenAsrForVideo = false;
+    initPromise = null;
+    initFailedMessage = '';
+    inFlightSlices.clear();
+    slices = [];
+    sliceStates.clear();
+    mergedCues = [];
+    currentSliceIndex = 0;
+    isEnabled = false;
+    resumeOnNextVideoReady = keepResumeFlag ? wasActive : false;
+    resolveOfficialStatusWaiters();
+    resolvePlayUrlWaiters();
+
+    danmakuManager.resetForVideo(newCid);
+    danmakuManager.mount(overlay.hostEl, settings);
+    overlay.renderCue(null);
+    refreshOfficialBanner();
+    updateUiStatus(
+      resumeOnNextVideoReady
+        ? '检测到切换视频，正在等待新视频信息并自动刷新字幕...'
+        : '待机中：点击下方按钮按需切片识别并翻译'
+    );
+  }
+
+  async function fetchAuthoritativeViewMeta(bvid) {
+    if (!bvid || !/^BV[a-zA-Z0-9]+$/i.test(bvid)) return null;
+    try {
+      const r = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
+        credentials: 'include'
+      });
+      if (!r.ok) return null;
+      const j = await r.json();
+      const d = j && j.data;
+      if (!d || !d.cid) return null;
+      const meta = {
+        bvid: d.bvid || bvid,
+        aid: Number(d.aid) || 0,
+        cid: Number(d.cid) || 0,
+        pages: Array.isArray(d.pages) ? d.pages : [],
+        title: d.title || '',
+        desc: d.desc || '',
+        owner: (d.owner && d.owner.name) || '',
+        duration: Number(d.duration) || 0
+      };
+      window.postMessage({ source: 'biliqwen-content', type: 'REGISTER_VIEW_META', meta }, '*');
+      return meta;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleSpaNavigation() {
+    const nextRoute = getRouteKeyFromLocation();
+    if (nextRoute === lastRouteKey) return;
+    lastRouteKey = nextRoute;
+    spaSwitchedAtMs = Date.now();
+    diag('SPA_NAV', { nextRoute, href: window.location.href });
+
+    // Immediately clear old video's subtitles & danmaku!
+    currentSnapshot = null;
+    resetVideoRuntimeState({ keepResumeFlag: true, newVideoKey: '', newCid: 0 });
+
+    const myRoute = nextRoute;
+    const liveBvid = extractLiveBvidFromLocation();
+    if (liveBvid) {
+      // Immediately fetch ground-truth cid, aid & title for the new BV!
+      await fetchAuthoritativeViewMeta(liveBvid);
+      if (getRouteKeyFromLocation() !== myRoute) return;
+      const snap0 = await requestPageInfo();
+      if (getRouteKeyFromLocation() === myRoute && snap0 && snap0.cid) {
+        handleSnapshotUpdate(snap0);
+      }
+    }
+
+    // Gentle follow-up check in case playurl / wbi/v2 arrived right after view meta
+    for (const delay of [500, 1400]) {
+      const tId = setTimeout(async () => {
+        if (getRouteKeyFromLocation() !== myRoute) return;
+        if (isEnabled && (slices.length > 0 || initPromise)) return;
+        const snap = await requestPageInfo();
+        if (getRouteKeyFromLocation() === myRoute && snap && snap.cid) {
+          handleSnapshotUpdate(snap);
+        }
+      }, delay);
+      spaTimers.push(tId);
+    }
+  }
+
+  function handleSnapshotUpdate(snap) {
+    if (!snap) return;
+
+    // 1. Reject stale snapshots belonging to a previous/different video URL!
+    const liveBvid = extractLiveBvidFromLocation();
+    if (liveBvid && snap.bvid && snap.bvid.toLowerCase() !== liveBvid.toLowerCase()) {
+      return;
+    }
+    // 2. Wait until authoritative cid is resolved (prevents bogus BV:1 -> BV:cid double reset oscillation!)
+    if (!snap.cid) {
+      return;
+    }
+
+    const snapRoute = getRouteKeyFromLocation();
+    if (lastRouteKey && snapRoute !== lastRouteKey) {
+      handleSpaNavigation();
+      return;
+    }
+    lastRouteKey = snapRoute;
+
+    const newVideoKey = `${(snap.bvid || location.pathname).toLowerCase()}:${snap.cid}`;
+    const videoChanged = Boolean(currentVideoKey && newVideoKey !== currentVideoKey);
+    const sameCid = Boolean(currentSnapshot && currentSnapshot.cid && Number(currentSnapshot.cid) === Number(snap.cid));
+
+    // Preserve already-captured official subtitles ONLY when it is the exact same cid AND bvid
+    if (
+      sameCid &&
+      (!snap.officialSubtitles || !snap.officialSubtitles.length) &&
+      currentSnapshot.officialSubtitles &&
+      currentSnapshot.officialSubtitles.length
+    ) {
+      snap.officialSubtitles = currentSnapshot.officialSubtitles;
+      snap.hasOfficialSubtitles = currentSnapshot.hasOfficialSubtitles;
+    }
+
+    currentSnapshot = snap;
+    refreshOfficialBanner();
+
+    if (!currentVideoKey || videoChanged) {
+      resetVideoRuntimeState({
+        keepResumeFlag: videoChanged || resumeOnNextVideoReady,
+        newVideoKey,
+        newCid: snap.cid
+      });
+
+      // Wait for wbi/v2 or audioStreams; toggleEnabled itself will safely wait up to 2.5s for wbi/v2!
+      const hasSourceReady =
+        (snap.officialSubtitles && snap.officialSubtitles.length > 0) ||
+        snap.hasOfficialSubtitles === false ||
+        (snap.audioStreams && snap.audioStreams.length > 0) ||
+        Boolean(snap.durlFallback);
+
+      if (resumeOnNextVideoReady && hasSourceReady) {
+        resumeOnNextVideoReady = false;
+        toggleEnabled(true);
+      } else {
+        maybeAutoStart();
+      }
+
+      if (settings.danmakuEnabled) {
+        scheduleDanmakuForCurrentTime();
+      }
+    } else {
+      // Same video received updated audioStreams or official subtitles
+      if (danmakuManager.cid !== Number(snap.cid)) {
+        danmakuManager.resetForVideo(snap.cid);
+        danmakuManager.mount(overlay.hostEl, settings);
+        if (settings.danmakuEnabled) scheduleDanmakuForCurrentTime();
+      }
+      if (
+        resumeOnNextVideoReady &&
+        ((snap.officialSubtitles && snap.officialSubtitles.length) ||
+          snap.hasOfficialSubtitles === false ||
+          (snap.audioStreams && snap.audioStreams.length))
+      ) {
+        resumeOnNextVideoReady = false;
+        toggleEnabled(true);
+      } else if (!initPromise && !slicer && !officialSourceCues && snap.audioStreams && snap.audioStreams.length > 0 && isEnabled) {
+        scheduleForCurrentTime(true);
+      }
+    }
+  }
+
+  // Listen to messages from Popup
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || !msg.type) return false;
+    (async () => {
+      switch (msg.type) {
+        case 'POPUP_GET_STATUS': {
+          let readyCount = 0;
+          for (const st of sliceStates.values()) {
+            if (st.status === 'ready') readyCount++;
+          }
+          sendResponse({
+            ok: true,
+            isBilibiliVideo: Boolean(currentVideoKey),
+            title: (currentSnapshot && currentSnapshot.title) || document.title,
+            bvid: (currentSnapshot && currentSnapshot.bvid) || '',
+            enabled: isEnabled,
+            readySlices: readyCount,
+            totalSlices: slices.length,
+            hasOfficialSubtitles: currentSnapshot ? currentSnapshot.hasOfficialSubtitles : null
+          });
+          return;
+        }
+        case 'POPUP_TOGGLE_ENABLED': {
+          await toggleEnabled(msg.enabled);
+          sendResponse({ ok: true, enabled: isEnabled });
+          return;
+        }
+        case 'POPUP_RETRANSLATE': {
+          if (currentVideoKey) {
+            await Cache.clearVideoTranslationCache(currentVideoKey);
+            sliceStates.clear();
+            rebuildMergedCues();
+            if (!isEnabled) isEnabled = true;
+            await scheduleForCurrentTime(true);
+          }
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'POPUP_EXPORT_SRT': {
+          exportSrtFile();
+          sendResponse({ ok: true });
+          return;
+        }
+        default:
+          sendResponse({ ok: false });
+      }
+    })();
+    return true;
+  });
+
+  async function bootstrap() {
+    await loadSettings();
+
+    const tryMount = async () => {
+      const mounted = overlay.mount(settings);
+      if (mounted) {
+        danmakuManager.mount(overlay.hostEl, settings);
+        refreshOverlayBilling();
+        bindVideoElement();
+        const snap = await requestPageInfo();
+        if (snap) handleSnapshotUpdate(snap);
+      }
+    };
+
+    await tryMount();
+
+    // Watch for Bilibili SPA navigation & lazy player mount
+    lastRouteKey = getRouteKeyFromLocation();
+    setInterval(async () => {
+      overlay.mount(settings);
+      danmakuManager.mount(overlay.hostEl, settings);
+      bindVideoElement();
+
+      const curRoute = getRouteKeyFromLocation();
+      if (curRoute !== lastRouteKey) {
+        handleSpaNavigation();
+      } else if (!currentSnapshot || !currentSnapshot.cid || (!currentSnapshot.audioStreams.length && !currentSnapshot.durlFallback)) {
+        const snap = await requestPageInfo();
+        if (snap && (snap.cid || snap.audioStreams.length || snap.durlFallback)) {
+          handleSnapshotUpdate(snap);
+        }
+      }
+    }, 1000);
+  }
+
+  bootstrap();
+})();

@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BiliQwen AI 双语字幕 · 设置中心</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="../icons/icon48.png" alt="logo" />
+        <div>
+          <h1>BiliQwen AI</h1>
+          <p>B站千问ASR双语字幕</p>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="api">🔑 API 与模型</button>
+        <button class="nav-item" data-tab="translate">🌐 翻译与 Prompt</button>
+        <button class="nav-item" data-tab="danmaku">💬 双语精选弹幕</button>
+        <button class="nav-item" data-tab="glossary">📖 术语表词典</button>
+        <button class="nav-item" data-tab="slicing">✂️ 切片与预加载</button>
+        <button class="nav-item" data-tab="billing">💰 本月账单统计</button>
+        <button class="nav-item" data-tab="style">🎨 字幕外观样式</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="btnSaveAll" class="save-btn">保存全部设置</button>
+        <div id="saveToast" class="toast"></div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <!-- TAB 1: API & Models -->
+      <section class="tab-panel active" id="tab-api">
+        <h2>API 与模型配置</h2>
+        <p class="desc">音频语音识别使用阿里云百炼千问 ASR（免自建 OSS，自动使用百炼临时存储空间）；翻译模型默认复用百炼，也可自由切换任意 OpenAI 兼容接口。</p>
+
+        <div class="card">
+          <h3>1. 阿里云百炼千问 ASR（语音识别）</h3>
+          <div class="grid-2">
+            <label class="field span-2">
+              <span>百炼 API Key (DASHSCOPE_API_KEY)</span>
+              <div class="input-with-btn">
+                <input type="password" id="dashscopeApiKey" placeholder="sk-xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="off" />
+                <button type="button" class="mini-btn" data-toggle-pwd="dashscopeApiKey">显示</button>
+              </div>
+              <small>在阿里云百炼控制台获取，仅保存在本地浏览器，不上传第三方服务器。</small>
+            </label>
+
+            <label class="field">
+              <span>百炼服务地域</span>
+              <select id="dashscopeRegion">
+                <option value="cn">中国内地·北京 (dashscope.aliyuncs.com)</option>
+                <option value="intl">国际·新加坡 (dashscope-intl.aliyuncs.com)</option>
+                <option value="custom">自定义网关地址</option>
+              </select>
+            </label>
+
+            <label class="field" id="dashscopeCustomUrlWrap">
+              <span>自定义百炼 Base URL</span>
+              <input type="text" id="dashscopeCustomBaseUrl" placeholder="https://dashscope.aliyuncs.com" />
+            </label>
+
+            <label class="field">
+              <span>ASR 模型名称（支持下拉或手动输入任意最新模型）</span>
+              <input type="text" id="asrModel" list="asrModelList" placeholder="qwen-audio-3.1-asr-flash-filetrans" />
+              <datalist id="asrModelList"></datalist>
+            </label>
+
+            <label class="field">
+              <span>视频原声语言</span>
+              <select id="asrLanguage"></select>
+            </label>
+          </div>
+
+          <div class="check-row">
+            <label class="checkbox">
+              <input type="checkbox" id="asrEnableWords" />
+              <span>启用字词级时间戳（用于长句智能断行，强烈建议开启）</span>
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="asrEnableItn" />
+              <span>启用逆文本标准化 ITN（口语数字转为 123）</span>
+            </label>
+          </div>
+
+          <label class="field" style="margin-top: 10px;">
+            <span>附加 ASR Parameters JSON（可选，例如自定义热词表 vocabulary_id）</span>
+            <input type="text" id="asrExtraParamsJson" placeholder='留空即可，示例: {"vocabulary_id":"vocab-xxx"}' />
+          </label>
+
+          <div class="test-bar">
+            <button type="button" id="btnTestAsr" class="sec-btn">测试百炼 ASR 连接（0 费用）</button>
+            <span id="asrTestResult" class="test-msg"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>2. 字幕翻译大模型 API（插件内可随时调整）</h3>
+          <div class="grid-2">
+            <label class="field">
+              <span>API 预设服务商</span>
+              <select id="translatePreset"></select>
+            </label>
+
+            <label class="field">
+              <span>翻译模型名称</span>
+              <input type="text" id="translateModel" list="translateModelList" placeholder="qwen-plus" />
+              <datalist id="translateModelList">
+                <option value="gemini-4-neon"></option>
+                <option value="gemini-4-hydrogen"></option>
+                <option value="gemini-3.8-flash"></option>
+                <option value="qwen-plus"></option>
+                <option value="qwen-flash"></option>
+                <option value="qwen-turbo"></option>
+                <option value="qwen-max"></option>
+                <option value="qwen-mt-turbo"></option>
+                <option value="deepseek-chat"></option>
+                <option value="gpt-4o-mini"></option>
+              </datalist>
+            </label>
+
+            <label class="field span-2">
+              <span>Chat Completions 接口地址 (Base URL)</span>
+              <input type="text" id="translateBaseUrl" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions" />
+            </label>
+
+            <div class="field span-2">
+              <label class="checkbox">
+                <input type="checkbox" id="translateReuseDashscopeKey" />
+                <span>直接复用上面的百炼 API Key（使用百炼翻译模型时无需填两遍）</span>
+              </label>
+            </div>
+
+            <label class="field span-2" id="translateKeyWrap">
+              <span>独立翻译 API Key</span>
+              <div class="input-with-btn">
+                <input type="password" id="translateApiKey" placeholder="sk-xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="off" />
+                <button type="button" class="mini-btn" data-toggle-pwd="translateApiKey">显示</button>
+              </div>
+            </label>
+
+            <label class="field">
+              <span>温度 (Temperature，建议 0.1 ~ 0.4)</span>
+              <input type="number" id="translateTemperature" min="0" max="1.5" step="0.05" />
+            </label>
+
+            <label class="field">
+              <span>思考深度 (reasoning_effort · Gemini 4 强烈建议选 low 省费)</span>
+              <select id="translateReasoningEffort">
+                <option value="">不传（使用模型默认）</option>
+                <option value="low">low（推荐·Gemini 4 省 50%+ 思考费且快）</option>
+                <option value="minimal">minimal（最低思考）</option>
+                <option value="medium">medium（中等思考）</option>
+                <option value="high">high（深度思考·较贵）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="test-bar">
+            <button type="button" id="btnTestTranslate" class="sec-btn">测试翻译 API 连接</button>
+            <span id="translateTestResult" class="test-msg"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Translation & Prompt -->
+      <section class="tab-panel" id="tab-translate">
+        <h2>翻译策略与自定义 Prompt</h2>
+        <p class="desc">支持像沉浸式翻译一样精细控制目标语言、每批翻译行数、上下文参考行数以及完整的系统/用户提示词。</p>
+
+        <div class="card">
+          <h3>语言与批量控制</h3>
+          <div class="grid-3">
+            <label class="field">
+              <span>目标翻译语言</span>
+              <select id="targetLanguage"></select>
+            </label>
+
+            <label class="field" id="customLangWrap">
+              <span>自定义目标语言名称</span>
+              <input type="text" id="customTargetLanguage" placeholder="例如: Cantonese / Latin" />
+            </label>
+
+            <label class="field">
+              <span>每批翻译字幕行数 (Batch Size)</span>
+              <input type="number" id="batchSize" min="5" max="80" step="1" />
+              <small>推荐 15~25 行：上下文连贯且不易漏行</small>
+            </label>
+
+            <label class="field">
+              <span>上文参考行数 (Context Lines)</span>
+              <input type="number" id="contextLines" min="0" max="15" step="1" />
+              <small>带入前一批/前一片末尾 N 行做连贯参考</small>
+            </label>
+
+            <label class="field">
+              <span>批量并发请求数</span>
+              <input type="number" id="translateConcurrency" min="1" max="5" step="1" />
+              <small>设为 1 时逐批传递精确译文上下文；2~3 速度更快</small>
+            </label>
+          </div>
+
+          <div class="check-row" style="margin-top: 10px;">
+            <label class="checkbox">
+              <input type="checkbox" id="onlyMatchedGlossary" />
+              <span>仅将本批次字幕中实际出现的术语词条注入 Prompt（更省 Token、遵循率更高）</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>自定义 Prompt 模板</h3>
+            <button type="button" id="btnResetPrompt" class="mini-btn">恢复默认 Prompt</button>
+          </div>
+
+          <div class="vars-hint">
+            可用占位符（点击复制）：
+            <code class="var-chip">{{target_lang}}</code>
+            <code class="var-chip">{{source_lang}}</code>
+            <code class="var-chip">{{video_title}}</code>
+            <code class="var-chip">{{video_desc}}</code>
+            <code class="var-chip">{{glossary}}</code>
+            <code class="var-chip">{{context}}</code>
+            <code class="var-chip">{{subtitles_json}}</code>
+          </div>
+
+          <label class="field" style="margin-top: 10px;">
+            <span>System Prompt（系统提示词）</span>
+            <textarea id="systemPrompt" rows="8"></textarea>
+          </label>
+
+          <label class="field" style="margin-top: 12px;">
+            <span>User Prompt（每批字幕请求模板）</span>
+            <textarea id="userPrompt" rows="8"></textarea>
+          </label>
+        </div>
+      </section>
+
+      <!-- TAB 2.5: Bilingual Danmaku -->
+      <section class="tab-panel" id="tab-danmaku">
+        <h2>AI 双语精选弹幕</h2>
+        <p class="desc">自动截获 B 站弹幕分段（seg.so），通过本地高频梗词典 0 Token 命中 + 同视频去重 + 权重限流 + 关联当前 ASR 字幕上下文，实现既省钱又有梗的跨国双语弹幕体验。</p>
+
+        <div class="card">
+          <h3>基础开关与展示形式</h3>
+          <div class="check-row" style="margin-top: 0; margin-bottom: 12px;">
+            <label class="checkbox">
+              <input type="checkbox" id="danmakuEnabled" />
+              <span>启用 AI 双语精选弹幕（可在播放器右上角面板随时开关）</span>
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="danmakuUseStaticDict" />
+              <span>优先命中本地高频梗词典（哈哈/666/前方高能/草/泪目等 0 Token 秒翻）</span>
+            </label>
+          </div>
+
+          <div class="grid-3">
+            <label class="field">
+              <span>双语弹幕展示模式</span>
+              <select id="danmakuDisplayMode">
+                <option value="both">原弹幕内联 + 左下双语流（推荐）</option>
+                <option value="inline">仅原弹幕内联追加译文</option>
+                <option value="panel">仅左下角独立双语高能流</option>
+              </select>
+              <small>若 B 站播放器开启了 Canvas/WebGL 弹幕，请使用左下双语流</small>
+            </label>
+
+            <label class="field">
+              <span>每秒精选弹幕上限</span>
+              <input type="number" id="danmakuMaxPerSec" min="0.5" max="5" step="0.5" />
+              <small>推荐 1 ~ 1.5 条/秒，防止画面糊死且极省 Token</small>
+            </label>
+
+            <label class="field">
+              <span>最低弹幕质量权重 (1~10)</span>
+              <input type="number" id="danmakuMinWeight" min="1" max="10" step="1" />
+              <small>B 站智能云屏蔽权重，调高可只翻热门高质量弹幕</small>
+            </label>
+
+            <label class="field">
+              <span>每批翻译弹幕条数</span>
+              <input type="number" id="danmakuBatchSize" min="10" max="100" step="5" />
+              <small>推荐 40~60 条/批</small>
+            </label>
+
+            <label class="field span-2">
+              <span>弹幕独立模型覆盖（可选，留空则复用字幕翻译模型）</span>
+              <input type="text" id="danmakuCustomModel" list="translateModelList" placeholder="留空复用主模型；例如字幕用 gemini-4-neon，此处填 gemini-4-hydrogen 省半价" />
+              <small>复用同一服务商 Base URL 与 API Key，可单独指定更便宜的模型翻弹幕</small>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="flex-wrap:wrap; gap:10px;">
+            <h3>0 Token 高频弹幕直译词典（分语言独立保存 · 整条弹幕精确命中即秒翻）</h3>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span style="font-size:12px; color:#9ca3af;">编辑语言词库：</span>
+              <select id="danmakuDictLangSelect" style="width:auto; min-width:140px; padding:5px 8px; font-size:12px;"></select>
+            </div>
+          </div>
+          <p class="desc" style="margin-top:0; margin-bottom:10px;">
+            每行一条，格式 <code>原弹幕=译文</code>，支持用 <code>|</code> 合并同义写法（如 <code>红温|红温了=열받아서 얼굴 빨개짐🔥</code>），以 <code>#</code> 开头为注释。每种目标语言独立保存，点击「合并官方热梗库」<strong>只会补充缺失词条，绝不覆盖你的新增内容</strong>。另外，整条弹幕若完全命中「术语表词典」也会自动 0 Token 秒翻。
+          </p>
+
+          <div class="dm-quick-add-row">
+            <input type="text" id="newDmOrig" placeholder="快速新增原弹幕（支持 | 写同义词，如：豪|豪听）" />
+            <input type="text" id="newDmTrans" placeholder="对应译文（如：굿!）" />
+            <button type="button" id="btnAddDmMeme" class="primary-sm-btn">+ 添加并保存</button>
+          </div>
+
+          <textarea id="danmakuStaticDictText" rows="12" placeholder="心生爱慕|已心生爱慕=설레서 반해버림💘"></textarea>
+
+          <div class="dm-dict-toolbar">
+            <div class="dm-dict-actions">
+              <button type="button" id="btnSaveDanmakuDict" class="primary-sm-btn">💾 保存直译词典</button>
+              <button type="button" id="btnMergeDmPreset" class="sec-btn">+ 合并官方热梗库（保留自定义）</button>
+              <button type="button" id="btnImportDmDict" class="mini-btn">导入合并 .txt</button>
+              <button type="button" id="btnExportDmDict" class="mini-btn">导出 .txt</button>
+              <input type="file" id="dmDictFileInput" accept=".txt,.csv,.ini,text/plain" class="hidden" />
+            </div>
+            <button type="button" id="btnResetDmDict" class="del-btn" title="用内置默认词库覆盖当前语言词库">恢复默认</button>
+          </div>
+
+          <div class="test-bar" style="margin-top: 8px; justify-content: space-between;">
+            <span id="dmDictCountHint" class="test-msg">当前已配置 0 条 0-Token 弹幕映射</span>
+            <span id="dmDictSaveBadge" class="save-badge saved">✓ 已保存</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>弹幕专属 Prompt（自动带入同时间段 ASR 字幕上下文）</h3>
+            <button type="button" id="btnResetDanmakuPrompt" class="mini-btn">恢复默认弹幕 Prompt</button>
+          </div>
+
+          <div class="vars-hint">
+            可用占位符：
+            <code class="var-chip">{{target_lang}}</code>
+            <code class="var-chip">{{video_title}}</code>
+            <code class="var-chip">{{glossary}}</code>
+            <code class="var-chip">{{subtitle_context}}</code>
+            <code class="var-chip">{{danmaku_json}}</code>
+          </div>
+
+          <label class="field" style="margin-top: 10px;">
+            <span>弹幕 System Prompt</span>
+            <textarea id="danmakuSystemPrompt" rows="6"></textarea>
+          </label>
+
+          <label class="field" style="margin-top: 12px;">
+            <span>弹幕 User Prompt</span>
+            <textarea id="danmakuUserPrompt" rows="6"></textarea>
+          </label>
+        </div>
+      </section>
+
+      <!-- TAB 3: Glossary -->
+      <section class="tab-panel" id="tab-glossary">
+        <h2>指定词翻译结果（术语表 / Glossary）</h2>
+        <p class="desc">强制指定专有名词、人名、游戏黑话、B 站热梗的固定译法。可选填「适用范围关键词」，仅在视频标题或 UP 主名命中该词时生效（留空则全局生效）。</p>
+
+        <div class="card">
+          <div class="glossary-add-row">
+            <input type="text" id="newTermSource" placeholder="原词（如：UP主 / 原神）" />
+            <input type="text" id="newTermTarget" placeholder="指定译文（如：업로더 / 원신）" />
+            <input type="text" id="newTermScope" placeholder="适用关键词（留空=全局）" />
+            <button type="button" id="btnAddTerm" class="primary-sm-btn">+ 添加词条</button>
+          </div>
+
+          <table class="glossary-table">
+            <thead>
+              <tr>
+                <th style="width: 44px;">启用</th>
+                <th>原词</th>
+                <th>指定译文</th>
+                <th>适用范围（留空=全局）</th>
+                <th style="width: 64px;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="glossaryTbody"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3>批量导入 / 导出（每行一条：原词=译文 或 原词=译文=范围关键词）</h3>
+          <textarea id="glossaryBulkText" rows="5" placeholder="弹幕=탄막&#10;一键三连=좋아요·코인·즐겨찾기&#10;派蒙=페이몬=原神"></textarea>
+          <div class="test-bar">
+            <button type="button" id="btnBulkImport" class="sec-btn">导入合并到术语表</button>
+            <button type="button" id="btnBulkExport" class="sec-btn">导出当前术语到文本框</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Slicing & Prefetch -->
+      <section class="tab-panel" id="tab-slicing">
+        <h2>按需动态切片与预加载策略</h2>
+        <p class="desc">利用 B 站 DASH 音频分片索引，按需拉取当前观看切片。只有当当前切片快播完时才静默上传下一片做 ASR 和翻译，兼顾首屏速度与省费。</p>
+
+        <div class="card">
+          <div class="grid-2">
+            <label class="field">
+              <span>首片时长（秒）</span>
+              <input type="number" id="firstSliceSeconds" min="20" max="240" step="5" />
+              <small>推荐 60~90 秒：开播首片体积小，10~20 秒内即可出字幕</small>
+            </label>
+
+            <label class="field">
+              <span>后续常规切片时长（秒）</span>
+              <input type="number" id="sliceSeconds" min="45" max="420" step="10" />
+              <small>推荐 120~180 秒：平衡排队开销与上下文完整度</small>
+            </label>
+
+            <label class="field">
+              <span>提前预加载阈值（秒）</span>
+              <input type="number" id="prefetchLeadSeconds" min="15" max="120" step="5" />
+              <small>当当前片剩余时间 ≤ 该值时，后台自动触发下一片 ASR + 翻译</small>
+            </label>
+
+            <label class="field">
+              <span>切片边界安全重叠（秒）</span>
+              <input type="number" id="sliceOverlapSeconds" min="0" max="6" step="0.5" />
+              <small>推荐 2.5 秒：避免切点把一句话劈成两半，插件自动按句子中点去重</small>
+            </label>
+
+            <label class="field">
+              <span>单行字幕最大字数（超长句自动按词时间戳拆分）</span>
+              <input type="number" id="maxSentenceChars" min="14" max="80" step="2" />
+              <small>推荐 28~38 字，让双语字幕更紧凑好读</small>
+            </label>
+          </div>
+
+          <div class="check-row" style="margin-top: 12px;">
+            <label class="checkbox">
+              <input type="checkbox" id="preferOfficialSubtitles" />
+              <span>视频有 B 站自带字幕时，优先免费复用自带字幕跳过千问 ASR（仍按切片懒加载翻译，省费且关键词更准）</span>
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="useBilibiliAiSubtitles" />
+              <span>同时允许复用 B 站自带 AI 自动字幕（如 ai-zh；取消勾选则仅复用 UP 主手打字幕，AI 字幕改走千问 ASR）</span>
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="autoStartWhenNoSubtitle" />
+              <span>检测到 B 站视频无官方字幕时，自动启动首片 AI 识别与翻译</span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4.5: Monthly Billing -->
+      <section class="tab-panel" id="tab-billing">
+        <h2>本月 API 消耗与美元账单统计</h2>
+        <p class="desc">实时读取大模型 API 返回的真实 usage（已自动将 Gemini 思考 token 计入输出费用），按自然月自动滚动统计。结果仅供参考，实际扣费请以 AI Studio / 阿里云控制台为准。</p>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 id="billingMonthTitle">本月账单总览</h3>
+            <div style="display:flex; gap:8px;">
+              <button type="button" id="btnRefreshBilling" class="mini-btn">刷新统计</button>
+              <button type="button" id="btnResetBilling" class="del-btn">清零本月统计</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-box">
+              <span class="kpi-label">本月预估翻译花费</span>
+              <strong id="kpiTotalUsd" class="kpi-val">$0.000</strong>
+            </div>
+            <div class="kpi-box">
+              <span class="kpi-label">输入 Tokens</span>
+              <strong id="kpiPromptTok" class="kpi-val">0</strong>
+            </div>
+            <div class="kpi-box">
+              <span class="kpi-label">输出 + 思考 Tokens</span>
+              <strong id="kpiOutputTok" class="kpi-val">0</strong>
+            </div>
+            <div class="kpi-box">
+              <span class="kpi-label">千问 ASR 识别总时长</span>
+              <strong id="kpiAsrMin" class="kpi-val">0.0 分钟</strong>
+            </div>
+          </div>
+
+          <div class="billing-progress-wrap">
+            <div class="billing-progress-meta">
+              <span>月度预算进度</span>
+              <span id="billingBudgetText">$0.000 / $10.00 (0%)</span>
+            </div>
+            <div class="billing-bar-bg">
+              <div id="billingBarFill" class="billing-bar-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>按模型分项明细</h3>
+          <div id="billingUnpricedNotice" class="warn-banner hidden">
+            检测到部分已调用模型未收录在内置美元价目表中，请在下方「覆盖输入/输出单价」填写该模型单价并保存，本月账单将自动重新计算。
+          </div>
+          <table class="glossary-table">
+            <thead>
+              <tr>
+                <th>模型名称</th>
+                <th>调用次数（字幕 / 弹幕）</th>
+                <th>输入 Tokens</th>
+                <th>输出+思考 Tokens</th>
+                <th>预估费用 (USD)</th>
+              </tr>
+            </thead>
+            <tbody id="billingModelTbody"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>预算与自定义单价（可选）</h3>
+            <button type="button" id="btnSaveBillingConfig" class="primary-sm-btn">💾 保存预算与单价</button>
+          </div>
+          <div class="grid-3">
+            <label class="field">
+              <span>每月预算上限 (USD)</span>
+              <input type="number" id="monthlyBudgetUsd" min="1" max="1000" step="1" />
+              <small>默认 $10，仅用于进度条提醒，不会强行中断</small>
+            </label>
+
+            <label class="field">
+              <span>覆盖输入单价 ($ / 1M tokens)</span>
+              <input type="number" id="customPriceInputPerM" min="0" step="0.01" placeholder="留空使用内置价目表" />
+              <small>内置已含 Gemini 4 Neon ($3/$15)、Hydrogen ($1.5/$7.5)、Qwen、DeepSeek、GPT 等</small>
+            </label>
+
+            <label class="field">
+              <span>覆盖输出单价 ($ / 1M tokens)</span>
+              <input type="number" id="customPriceOutputPerM" min="0" step="0.01" placeholder="留空使用内置价目表" />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Appearance -->
+      <section class="tab-panel" id="tab-style">
+        <h2>字幕外观与双语样式</h2>
+        <p class="desc">在播放器内也可以直接按住字幕上下拖动位置。</p>
+
+        <div class="card">
+          <div class="preview-stage">
+            <div class="preview-box" id="stylePreviewBox">
+              <div id="previewTrans" class="preview-trans">안녕하세요 여러분, 좋아요와 구독 부탁드립니다!</div>
+              <div id="previewOrig" class="preview-orig">大家好，欢迎一键三连！</div>
+            </div>
+          </div>
+
+          <div class="grid-3" style="margin-top: 14px;">
+            <label class="field">
+              <span>显示模式</span>
+              <select id="displayMode">
+                <option value="bilingual_trans_top">双语（译文在上）</option>
+                <option value="bilingual_orig_top">双语（原文在上）</option>
+                <option value="trans_only">仅显示译文</option>
+                <option value="orig_only">仅显示原文</option>
+                <option value="hidden">隐藏字幕</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>译文字号 (px)</span>
+              <input type="number" id="fontSizeTrans" min="12" max="48" step="1" />
+            </label>
+
+            <label class="field">
+              <span>原文字号 (px)</span>
+              <input type="number" id="fontSizeOrig" min="10" max="40" step="1" />
+            </label>
+
+            <label class="field">
+              <span>译文颜色</span>
+              <input type="color" id="colorTrans" />
+            </label>
+
+            <label class="field">
+              <span>原文颜色</span>
+              <input type="color" id="colorOrig" />
+            </label>
+
+            <label class="field">
+              <span>背景不透明度 (0 ~ 1)</span>
+              <input type="number" id="bgOpacity" min="0" max="1" step="0.05" />
+            </label>
+
+            <label class="field">
+              <span>距播放器底部距离 (%)</span>
+              <input type="number" id="bottomOffsetPercent" min="2" max="75" step="1" />
+            </label>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>

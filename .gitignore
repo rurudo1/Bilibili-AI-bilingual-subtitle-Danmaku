@@ -1,0 +1,22 @@
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Chrome extension packaging / local secrets
+*.crx
+*.pem
+*.zip
+.env
+.env.local
+
+# Logs & temp files
+*.log
+npm-debug.log*
+node_modules/

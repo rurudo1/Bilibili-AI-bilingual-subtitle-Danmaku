@@ -1,0 +1,837 @@
+import {
+  TARGET_LANGUAGES,
+  ASR_LANGUAGES,
+  ASR_MODELS,
+  TRANSLATE_PRESETS,
+  DEFAULT_SYSTEM_PROMPT,
+  DEFAULT_USER_PROMPT,
+  DEFAULT_DANMAKU_SYSTEM_PROMPT,
+  DEFAULT_DANMAKU_USER_PROMPT,
+  getDefaultDanmakuStaticText,
+  getDanmakuStaticDictForLang,
+  mergeDanmakuStaticDictText,
+  mergeSettings
+} from '../shared/config-esm.js';
+
+let settings = mergeSettings({});
+let toastTimer = null;
+let editingDmDictLang = 'ko';
+let dmDictDirty = false;
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function showToast(msg, isError = false) {
+  const el = $('saveToast');
+  el.textContent = msg;
+  el.style.color = isError ? '#f87171' : '#34d399';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.textContent = '';
+  }, 2600);
+}
+
+function populateStaticOptions() {
+  const asrModelList = $('asrModelList');
+  asrModelList.innerHTML = '';
+  for (const m of ASR_MODELS) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.label = m.name;
+    asrModelList.appendChild(opt);
+  }
+
+  const asrLangEl = $('asrLanguage');
+  asrLangEl.innerHTML = '';
+  for (const l of ASR_LANGUAGES) {
+    const opt = document.createElement('option');
+    opt.value = l.code;
+    opt.textContent = l.name;
+    asrLangEl.appendChild(opt);
+  }
+
+  const presetEl = $('translatePreset');
+  presetEl.innerHTML = '';
+  for (const [key, info] of Object.entries(TRANSLATE_PRESETS)) {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = info.name;
+    presetEl.appendChild(opt);
+  }
+
+  const targetLangEl = $('targetLanguage');
+  targetLangEl.innerHTML = '';
+  for (const l of TARGET_LANGUAGES) {
+    const opt = document.createElement('option');
+    opt.value = l.code;
+    opt.textContent = l.name;
+    targetLangEl.appendChild(opt);
+  }
+
+  const dmDictLangEl = $('danmakuDictLangSelect');
+  if (dmDictLangEl) {
+    dmDictLangEl.innerHTML = '';
+    for (const l of TARGET_LANGUAGES) {
+      const opt = document.createElement('option');
+      opt.value = l.code;
+      opt.textContent = l.name;
+      dmDictLangEl.appendChild(opt);
+    }
+  }
+}
+
+function syncConditionalVisibility() {
+  $('dashscopeCustomUrlWrap').classList.toggle('hidden', $('dashscopeRegion').value !== 'custom');
+  $('translateKeyWrap').classList.toggle('hidden', $('translateReuseDashscopeKey').checked);
+  $('customLangWrap').classList.toggle('hidden', $('targetLanguage').value !== 'custom');
+}
+
+function fillFormFromSettings() {
+  $('dashscopeApiKey').value = settings.dashscopeApiKey || '';
+  $('dashscopeRegion').value = settings.dashscopeRegion || 'cn';
+  $('dashscopeCustomBaseUrl').value = settings.dashscopeCustomBaseUrl || 'https://dashscope.aliyuncs.com';
+  $('asrModel').value = settings.asrModel || 'qwen-audio-3.1-asr-flash-filetrans';
+  $('asrLanguage').value = settings.asrLanguage || 'zh';
+  $('asrEnableWords').checked = settings.asrEnableWords !== false;
+  $('asrEnableItn').checked = Boolean(settings.asrEnableItn);
+  $('asrExtraParamsJson').value = settings.asrExtraParamsJson || '';
+
+  $('translatePreset').value = settings.translatePreset || 'dashscope_cn';
+  $('translateReuseDashscopeKey').checked = Boolean(settings.translateReuseDashscopeKey);
+  $('translateApiKey').value = settings.translateApiKey || '';
+  $('translateBaseUrl').value = settings.translateBaseUrl || '';
+  $('translateModel').value = settings.translateModel || 'qwen-plus';
+  $('translateTemperature').value = settings.translateTemperature ?? 0.3;
+  $('translateReasoningEffort').value = settings.translateReasoningEffort || '';
+
+  $('danmakuEnabled').checked = Boolean(settings.danmakuEnabled);
+  $('danmakuUseStaticDict').checked = settings.danmakuUseStaticDict !== false;
+  $('danmakuDisplayMode').value = settings.danmakuDisplayMode || 'both';
+  $('danmakuMaxPerSec').value = settings.danmakuMaxPerSec ?? 1.5;
+  $('danmakuMinWeight').value = settings.danmakuMinWeight ?? 1;
+  $('danmakuBatchSize').value = settings.danmakuBatchSize ?? 45;
+  $('danmakuCustomModel').value = settings.danmakuCustomModel || '';
+  editingDmDictLang = settings.targetLanguage || 'ko';
+  if ($('danmakuDictLangSelect')) {
+    $('danmakuDictLangSelect').value = editingDmDictLang;
+  }
+  $('danmakuStaticDictText').value = getDanmakuStaticDictForLang(settings, editingDmDictLang);
+  setDmDictDirty(false);
+  updateDanmakuDictCount();
+  $('danmakuSystemPrompt').value = settings.danmakuSystemPrompt || DEFAULT_DANMAKU_SYSTEM_PROMPT;
+  $('danmakuUserPrompt').value = settings.danmakuUserPrompt || DEFAULT_DANMAKU_USER_PROMPT;
+
+  $('targetLanguage').value = settings.targetLanguage || 'ko';
+  $('customTargetLanguage').value = settings.customTargetLanguage || '';
+  $('batchSize').value = settings.batchSize || 20;
+  $('contextLines').value = settings.contextLines ?? 4;
+  $('translateConcurrency').value = settings.translateConcurrency || 2;
+  $('onlyMatchedGlossary').checked = settings.onlyMatchedGlossary !== false;
+  $('systemPrompt').value = settings.systemPrompt || DEFAULT_SYSTEM_PROMPT;
+  $('userPrompt').value = settings.userPrompt || DEFAULT_USER_PROMPT;
+
+  $('preferOfficialSubtitles').checked = settings.preferOfficialSubtitles !== false;
+  $('useBilibiliAiSubtitles').checked = settings.useBilibiliAiSubtitles !== false;
+  $('firstSliceSeconds').value = settings.firstSliceSeconds || 75;
+  $('sliceSeconds').value = settings.sliceSeconds || 150;
+  $('prefetchLeadSeconds').value = settings.prefetchLeadSeconds || 50;
+  $('sliceOverlapSeconds').value = settings.sliceOverlapSeconds ?? 2.5;
+  $('maxSentenceChars').value = settings.maxSentenceChars || 34;
+  $('autoStartWhenNoSubtitle').checked = Boolean(settings.autoStartWhenNoSubtitle);
+
+  $('displayMode').value = settings.displayMode || 'bilingual_trans_top';
+  $('monthlyBudgetUsd').value = settings.monthlyBudgetUsd ?? 10;
+  $('customPriceInputPerM').value = settings.customPriceInputPerM ?? '';
+  $('customPriceOutputPerM').value = settings.customPriceOutputPerM ?? '';
+  $('fontSizeTrans').value = settings.fontSizeTrans || 24;
+  $('fontSizeOrig').value = settings.fontSizeOrig || 17;
+  $('colorTrans').value = settings.colorTrans || '#FFFFFF';
+  $('colorOrig').value = settings.colorOrig || '#E5E7EB';
+  $('bgOpacity').value = settings.bgOpacity ?? 0.62;
+  $('bottomOffsetPercent').value = settings.bottomOffsetPercent ?? 8;
+
+  syncConditionalVisibility();
+  renderGlossaryTable();
+  updateStylePreview();
+}
+
+function setDmDictDirty(dirty, customText) {
+  dmDictDirty = Boolean(dirty);
+  const badge = $('dmDictSaveBadge');
+  if (!badge) return;
+  badge.classList.toggle('dirty', dmDictDirty);
+  badge.classList.toggle('saved', !dmDictDirty);
+  badge.textContent = customText || (dmDictDirty ? '● 有未保存修改' : '✓ 已保存');
+}
+
+function syncCurrentDmDictToMemory() {
+  if (!settings.danmakuStaticDictByLang || typeof settings.danmakuStaticDictByLang !== 'object') {
+    settings.danmakuStaticDictByLang = {};
+  }
+  settings.danmakuStaticDictByLang[editingDmDictLang] = $('danmakuStaticDictText').value;
+}
+
+function collectSettingsFromForm() {
+  syncCurrentDmDictToMemory();
+  const targetLang = $('targetLanguage').value || 'ko';
+  const dictMap = Object.assign({}, settings.danmakuStaticDictByLang);
+  const activeDictText =
+    typeof dictMap[targetLang] === 'string' && dictMap[targetLang].trim()
+      ? dictMap[targetLang]
+      : getDefaultDanmakuStaticText(targetLang);
+
+  return mergeSettings({
+    dashscopeApiKey: $('dashscopeApiKey').value.trim(),
+    dashscopeRegion: $('dashscopeRegion').value,
+    dashscopeCustomBaseUrl: $('dashscopeCustomBaseUrl').value.trim(),
+    asrModel: $('asrModel').value.trim() || 'qwen-audio-3.1-asr-flash-filetrans',
+    asrLanguage: $('asrLanguage').value,
+    asrEnableWords: $('asrEnableWords').checked,
+    asrEnableItn: $('asrEnableItn').checked,
+    asrExtraParamsJson: $('asrExtraParamsJson').value.trim(),
+
+    translatePreset: $('translatePreset').value,
+    translateReuseDashscopeKey: $('translateReuseDashscopeKey').checked,
+    translateApiKey: $('translateApiKey').value.trim(),
+    translateBaseUrl: $('translateBaseUrl').value.trim(),
+    translateModel: $('translateModel').value.trim(),
+    translateTemperature: Number($('translateTemperature').value),
+    translateReasoningEffort: $('translateReasoningEffort').value,
+
+    danmakuEnabled: $('danmakuEnabled').checked,
+    danmakuUseStaticDict: $('danmakuUseStaticDict').checked,
+    danmakuDisplayMode: $('danmakuDisplayMode').value,
+    danmakuMaxPerSec: Number($('danmakuMaxPerSec').value) || 1.5,
+    danmakuMinWeight: Number($('danmakuMinWeight').value) || 1,
+    danmakuBatchSize: Number($('danmakuBatchSize').value) || 45,
+    danmakuCustomModel: $('danmakuCustomModel').value.trim(),
+    danmakuStaticDictText: activeDictText,
+    danmakuStaticDictByLang: dictMap,
+    danmakuSystemPrompt: $('danmakuSystemPrompt').value,
+    danmakuUserPrompt: $('danmakuUserPrompt').value,
+
+    targetLanguage: targetLang,
+    customTargetLanguage: $('customTargetLanguage').value.trim(),
+    batchSize: Number($('batchSize').value) || 20,
+    contextLines: Number($('contextLines').value) || 0,
+    translateConcurrency: Number($('translateConcurrency').value) || 2,
+    onlyMatchedGlossary: $('onlyMatchedGlossary').checked,
+    systemPrompt: $('systemPrompt').value,
+    userPrompt: $('userPrompt').value,
+
+    glossary: settings.glossary || [],
+
+    preferOfficialSubtitles: $('preferOfficialSubtitles').checked,
+    useBilibiliAiSubtitles: $('useBilibiliAiSubtitles').checked,
+    firstSliceSeconds: Number($('firstSliceSeconds').value) || 75,
+    sliceSeconds: Number($('sliceSeconds').value) || 150,
+    prefetchLeadSeconds: Number($('prefetchLeadSeconds').value) || 50,
+    sliceOverlapSeconds: Number($('sliceOverlapSeconds').value) || 0,
+    maxSentenceChars: Number($('maxSentenceChars').value) || 34,
+    autoStartWhenNoSubtitle: $('autoStartWhenNoSubtitle').checked,
+
+    displayMode: $('displayMode').value,
+    monthlyBudgetUsd: Number($('monthlyBudgetUsd').value) || 10,
+    customPriceInputPerM: $('customPriceInputPerM').value.trim(),
+    customPriceOutputPerM: $('customPriceOutputPerM').value.trim(),
+    fontSizeTrans: Number($('fontSizeTrans').value) || 24,
+    fontSizeOrig: Number($('fontSizeOrig').value) || 17,
+    colorTrans: $('colorTrans').value || '#FFFFFF',
+    colorOrig: $('colorOrig').value || '#E5E7EB',
+    bgOpacity: Number($('bgOpacity').value),
+    bottomOffsetPercent: Number($('bottomOffsetPercent').value) || 8
+  });
+}
+
+async function saveAllSettings(customSuccessMsg) {
+  const extraJson = $('asrExtraParamsJson').value.trim();
+  if (extraJson) {
+    try {
+      const parsed = JSON.parse(extraJson);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showToast('附加 ASR JSON 必须是对象格式', true);
+        return false;
+      }
+    } catch {
+      showToast('附加 ASR JSON 格式不合法', true);
+      return false;
+    }
+  }
+
+  settings = collectSettingsFromForm();
+  const resp = await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
+  if (resp && resp.ok) {
+    setDmDictDirty(false, '✓ 已保存并生效');
+    showToast(customSuccessMsg || '✓ 设置已保存并即时生效');
+    refreshBillingStats();
+    return true;
+  } else {
+    showToast('保存失败', true);
+    return false;
+  }
+}
+
+async function refreshBillingStats() {
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: 'GET_MONTHLY_USAGE' });
+    if (!resp || !resp.ok || !resp.usage) return;
+    const u = resp.usage;
+    const budget = Math.max(0.1, Number(resp.monthlyBudgetUsd) || 10);
+    const usd = Number(u.totalUsd) || 0;
+    const pct = Math.min(100, (usd / budget) * 100);
+
+    const estNote = u.hasEstimatedTokens ? ' · 含估算' : '';
+    $('billingMonthTitle').textContent = `${u.month} 账单总览（共 ${u.totalRequests || 0} 次翻译请求${estNote}）`;
+    $('kpiTotalUsd').textContent = `$${usd.toFixed(4)}`;
+    $('kpiPromptTok').textContent = (u.totalPromptTokens || 0).toLocaleString();
+    $('kpiOutputTok').textContent = (u.totalOutputTokens || 0).toLocaleString();
+    $('kpiAsrMin').textContent = `${((u.asrSeconds || 0) / 60).toFixed(1)} 分钟`;
+
+    const unpricedBanner = $('billingUnpricedNotice');
+    if (unpricedBanner) {
+      unpricedBanner.classList.toggle('hidden', !u.hasUnpricedModels);
+    }
+
+    $('billingBudgetText').textContent = `$${usd.toFixed(4)} / $${budget.toFixed(2)} (${pct.toFixed(1)}%)`;
+    const bar = $('billingBarFill');
+    bar.style.width = `${pct.toFixed(1)}%`;
+    bar.classList.remove('warn', 'danger');
+    if (pct >= 90) bar.classList.add('danger');
+    else if (pct >= 70) bar.classList.add('warn');
+
+    const tbody = $('billingModelTbody');
+    tbody.innerHTML = '';
+    const entries = Object.entries(u.byModel || {});
+    if (entries.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.style.textAlign = 'center';
+      td.style.color = '#6b7280';
+      td.style.padding = '16px';
+      td.textContent = '本月暂无翻译消耗记录';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    entries.sort((a, b) => (b[1].usd || 0) - (a[1].usd || 0) || (b[1].requests || 0) - (a[1].requests || 0));
+    for (const [modelName, info] of entries) {
+      const tr = document.createElement('tr');
+      const usdText =
+        info.priceKnown === false
+          ? '未收录单价'
+          : `$${(Number(info.usd) || 0).toFixed(4)}`;
+      const cells = [
+        info.estimatedTokens ? `${modelName} (估算)` : modelName,
+        `${info.requests || 0} (${info.subtitleRequests || 0} / ${info.danmakuRequests || 0})`,
+        (info.promptTokens || 0).toLocaleString(),
+        (info.outputTokens || 0).toLocaleString(),
+        usdText
+      ];
+      cells.forEach((val, i) => {
+        const td = document.createElement('td');
+        td.textContent = val;
+        if (i === 4) {
+          td.style.color = info.priceKnown === false ? '#fbbf24' : '#34d399';
+          td.style.fontWeight = '600';
+          if (info.priceKnown === false) {
+            td.title = '请在下方填入自定义输入/输出单价后点击保存';
+          }
+        }
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function updateDanmakuDictCount() {
+  const raw = $('danmakuStaticDictText').value || '';
+  let aliasCount = 0;
+  let lineCount = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#') || t.startsWith('//')) continue;
+    const idx = t.indexOf('=');
+    if (idx <= 0 || !t.slice(idx + 1).trim()) continue;
+    lineCount++;
+    aliasCount += t
+      .slice(0, idx)
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean).length;
+  }
+  const hint = $('dmDictCountHint');
+  if (hint) {
+    hint.textContent = `当前共 ${lineCount} 组规则（覆盖 ${aliasCount} 个高频弹幕写法 · 命中即 0 Token 秒翻）`;
+  }
+}
+
+function renderGlossaryTable() {
+  const tbody = $('glossaryTbody');
+  tbody.innerHTML = '';
+
+  const list = settings.glossary || [];
+  if (list.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.style.color = '#6b7280';
+    td.style.textAlign = 'center';
+    td.style.padding = '16px';
+    td.textContent = '暂无自定义术语，可在上方添加或下方批量导入';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  list.forEach((item, idx) => {
+    const tr = document.createElement('tr');
+
+    const tdCheck = document.createElement('td');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = item.enabled !== false;
+    cb.addEventListener('change', () => {
+      settings.glossary[idx].enabled = cb.checked;
+    });
+    tdCheck.appendChild(cb);
+
+    const tdSrc = document.createElement('td');
+    const inSrc = document.createElement('input');
+    inSrc.type = 'text';
+    inSrc.value = item.source || '';
+    inSrc.addEventListener('input', () => {
+      settings.glossary[idx].source = inSrc.value;
+    });
+    tdSrc.appendChild(inSrc);
+
+    const tdTgt = document.createElement('td');
+    const inTgt = document.createElement('input');
+    inTgt.type = 'text';
+    inTgt.value = item.target || '';
+    inTgt.addEventListener('input', () => {
+      settings.glossary[idx].target = inTgt.value;
+    });
+    tdTgt.appendChild(inTgt);
+
+    const tdScope = document.createElement('td');
+    const inScope = document.createElement('input');
+    inScope.type = 'text';
+    inScope.placeholder = '全局';
+    inScope.value = item.scope || '';
+    inScope.addEventListener('input', () => {
+      settings.glossary[idx].scope = inScope.value;
+    });
+    tdScope.appendChild(inScope);
+
+    const tdDel = document.createElement('td');
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'del-btn';
+    btnDel.textContent = '删除';
+    btnDel.addEventListener('click', () => {
+      settings.glossary.splice(idx, 1);
+      renderGlossaryTable();
+    });
+    tdDel.appendChild(btnDel);
+
+    tr.appendChild(tdCheck);
+    tr.appendChild(tdSrc);
+    tr.appendChild(tdTgt);
+    tr.appendChild(tdScope);
+    tr.appendChild(tdDel);
+    tbody.appendChild(tr);
+  });
+}
+
+function updateStylePreview() {
+  const mode = $('displayMode').value;
+  const box = $('stylePreviewBox');
+  const tEl = $('previewTrans');
+  const oEl = $('previewOrig');
+
+  const opacity = Math.max(0, Math.min(1, Number($('bgOpacity').value) || 0));
+  box.style.background = `rgba(15, 17, 23, ${opacity})`;
+
+  tEl.style.fontSize = `${Number($('fontSizeTrans').value) || 24}px`;
+  tEl.style.color = $('colorTrans').value || '#FFFFFF';
+  oEl.style.fontSize = `${Number($('fontSizeOrig').value) || 17}px`;
+  oEl.style.color = $('colorOrig').value || '#E5E7EB';
+
+  if (mode === 'hidden') {
+    box.style.visibility = 'hidden';
+  } else {
+    box.style.visibility = 'visible';
+    tEl.style.display = mode === 'orig_only' ? 'none' : 'block';
+    oEl.style.display = mode === 'trans_only' ? 'none' : 'block';
+    if (mode === 'bilingual_orig_top') {
+      box.appendChild(oEl);
+      box.appendChild(tEl);
+    } else {
+      box.appendChild(tEl);
+      box.appendChild(oEl);
+    }
+  }
+}
+
+function bindEvents() {
+  // Sidebar tabs
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.nav-item').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      $(`tab-${btn.dataset.tab}`).classList.add('active');
+      if (btn.dataset.tab === 'billing') {
+        refreshBillingStats();
+      }
+    });
+  });
+
+  $('btnRefreshBilling').addEventListener('click', async () => {
+    await refreshBillingStats();
+    showToast('已刷新本月账单统计');
+  });
+
+  $('btnResetBilling').addEventListener('click', async () => {
+    if (!confirm('确定要清零本月的本地账单统计吗？')) return;
+    await chrome.runtime.sendMessage({ type: 'RESET_MONTHLY_USAGE' });
+    await refreshBillingStats();
+    showToast('本月统计已清零');
+  });
+
+  // Show/hide password toggles
+  document.querySelectorAll('[data-toggle-pwd]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = $(btn.dataset.togglePwd);
+      const isPwd = target.type === 'password';
+      target.type = isPwd ? 'text' : 'password';
+      btn.textContent = isPwd ? '隐藏' : '显示';
+    });
+  });
+
+  // Conditional field visibility
+  $('dashscopeRegion').addEventListener('change', syncConditionalVisibility);
+  $('translateReuseDashscopeKey').addEventListener('change', syncConditionalVisibility);
+  $('targetLanguage').addEventListener('change', syncConditionalVisibility);
+
+  // Preset switch auto-fills baseUrl, model, reuseKey & reasoningEffort
+  $('translatePreset').addEventListener('change', () => {
+    const preset = TRANSLATE_PRESETS[$('translatePreset').value];
+    if (!preset) return;
+    if (preset.baseUrl) $('translateBaseUrl').value = preset.baseUrl;
+    if (preset.defaultModel) $('translateModel').value = preset.defaultModel;
+    $('translateReuseDashscopeKey').checked = Boolean(preset.reuseDashscopeKey);
+    if (typeof preset.defaultReasoningEffort === 'string') {
+      $('translateReasoningEffort').value = preset.defaultReasoningEffort;
+    }
+    syncConditionalVisibility();
+  });
+
+  // Reset prompts
+  $('btnResetPrompt').addEventListener('click', () => {
+    $('systemPrompt').value = DEFAULT_SYSTEM_PROMPT;
+    $('userPrompt').value = DEFAULT_USER_PROMPT;
+    showToast('已恢复默认 Prompt（记得点保存）');
+  });
+
+  $('btnResetDanmakuPrompt').addEventListener('click', () => {
+    $('danmakuSystemPrompt').value = DEFAULT_DANMAKU_SYSTEM_PROMPT;
+    $('danmakuUserPrompt').value = DEFAULT_DANMAKU_USER_PROMPT;
+    showToast('已恢复默认弹幕 Prompt（记得点保存）');
+  });
+
+  // 0-Token Danmaku dictionary: per-language switching, quick add, save, non-destructive merge, import/export, safe reset
+  if ($('danmakuDictLangSelect')) {
+    $('danmakuDictLangSelect').addEventListener('change', () => {
+      // Preserve current edits in memory before switching language
+      syncCurrentDmDictToMemory();
+      editingDmDictLang = $('danmakuDictLangSelect').value || 'ko';
+      $('danmakuStaticDictText').value = getDanmakuStaticDictForLang(settings, editingDmDictLang);
+      updateDanmakuDictCount();
+      showToast(`已切换至 ${editingDmDictLang.toUpperCase()} 弹幕词库（原语言修改已保留）`);
+    });
+  }
+
+  const addQuickDmMeme = async () => {
+    const orig = $('newDmOrig').value.trim();
+    const trans = $('newDmTrans').value.trim();
+    if (!orig || !trans) {
+      showToast('请填写原弹幕和对应译文', true);
+      return;
+    }
+    const curText = $('danmakuStaticDictText').value || '';
+    const ruleLine = `${orig}=${trans}`;
+    const customHeader = '# === 我的自定义热梗（同名时优先覆盖上方条目） ===';
+    let nextText = '';
+    if (curText.includes(customHeader)) {
+      nextText = `${curText.replace(/\s+$/, '')}\n${ruleLine}`;
+    } else if (curText.trim()) {
+      nextText = `${curText.replace(/\s+$/, '')}\n\n${customHeader}\n${ruleLine}`;
+    } else {
+      nextText = `${customHeader}\n${ruleLine}`;
+    }
+    const ta = $('danmakuStaticDictText');
+    ta.value = nextText;
+    ta.scrollTop = ta.scrollHeight;
+    $('newDmOrig').value = '';
+    $('newDmTrans').value = '';
+    updateDanmakuDictCount();
+    await saveAllSettings(`✓ 已添加并保存：${orig} => ${trans}`);
+  };
+
+  if ($('btnAddDmMeme')) {
+    $('btnAddDmMeme').addEventListener('click', addQuickDmMeme);
+    ['newDmOrig', 'newDmTrans'].forEach((id) => {
+      $(id).addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addQuickDmMeme();
+        }
+      });
+    });
+  }
+
+  if ($('btnSaveDanmakuDict')) {
+    $('btnSaveDanmakuDict').addEventListener('click', async () => {
+      await saveAllSettings('✓ 弹幕直译词典已保存并即时生效');
+    });
+  }
+
+  if ($('btnMergeDmPreset')) {
+    $('btnMergeDmPreset').addEventListener('click', async () => {
+      const lang = editingDmDictLang || 'ko';
+      const preset = getDefaultDanmakuStaticText(lang);
+      const { mergedText, addedRules, addedAliases } = mergeDanmakuStaticDictText(
+        $('danmakuStaticDictText').value,
+        preset,
+        `合并自官方 ${lang.toUpperCase()} 热梗库`
+      );
+      if (addedRules === 0) {
+        showToast(`当前词库已包含官方 ${lang.toUpperCase()} 全部热梗，无需重复合并`);
+        return;
+      }
+      $('danmakuStaticDictText').value = mergedText;
+      updateDanmakuDictCount();
+      await saveAllSettings(`✓ 已合并新增 ${addedRules} 组（${addedAliases} 个写法）官方热梗并保存，自定义词条完好保留`);
+    });
+  }
+
+  if ($('btnImportDmDict') && $('dmDictFileInput')) {
+    $('btnImportDmDict').addEventListener('click', () => {
+      $('dmDictFileInput').value = '';
+      $('dmDictFileInput').click();
+    });
+    $('dmDictFileInput').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const { mergedText, addedRules, addedAliases } = mergeDanmakuStaticDictText(
+          $('danmakuStaticDictText').value,
+          text,
+          `导入自 ${file.name}`
+        );
+        if (addedRules === 0) {
+          showToast('导入文件中没有发现新的词条（已有词条已保留）');
+          return;
+        }
+        $('danmakuStaticDictText').value = mergedText;
+        updateDanmakuDictCount();
+        await saveAllSettings(`✓ 已导入合并 ${addedRules} 组（${addedAliases} 个写法）并保存`);
+      } catch {
+        showToast('读取导入文件失败', true);
+      }
+    });
+  }
+
+  if ($('btnExportDmDict')) {
+    $('btnExportDmDict').addEventListener('click', () => {
+      const text = $('danmakuStaticDictText').value || '';
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `biliqwen_danmaku_dict_${editingDmDictLang || 'ko'}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1200);
+      showToast('已导出当前语言直译词典 .txt');
+    });
+  }
+
+  if ($('btnResetDmDict')) {
+    $('btnResetDmDict').addEventListener('click', async () => {
+      const lang = editingDmDictLang || 'ko';
+      if (!confirm(`确定将 ${lang.toUpperCase()} 词库重置为官方默认热梗库吗？你新增的自定义词条将会被清空。`)) {
+        return;
+      }
+      $('danmakuStaticDictText').value = getDefaultDanmakuStaticText(lang);
+      updateDanmakuDictCount();
+      await saveAllSettings(`✓ 已恢复 ${lang.toUpperCase()} 官方默认热梗库并保存`);
+    });
+  }
+
+  $('danmakuStaticDictText').addEventListener('input', () => {
+    updateDanmakuDictCount();
+    setDmDictDirty(true);
+  });
+
+  if ($('btnSaveBillingConfig')) {
+    $('btnSaveBillingConfig').addEventListener('click', async () => {
+      await saveAllSettings('✓ 预算与自定义单价已保存，账单已重算');
+    });
+  }
+
+  // Global Ctrl+S / Cmd+S shortcut to save settings
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      saveAllSettings();
+    }
+  });
+
+  // Copy placeholder chips
+  document.querySelectorAll('.var-chip').forEach((chip) => {
+    chip.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(chip.textContent);
+        showToast(`已复制 ${chip.textContent}`);
+      } catch {
+        // Ignore clipboard error
+      }
+    });
+  });
+
+  // Glossary add
+  $('btnAddTerm').addEventListener('click', () => {
+    const source = $('newTermSource').value.trim();
+    const target = $('newTermTarget').value.trim();
+    const scope = $('newTermScope').value.trim();
+    if (!source || !target) {
+      showToast('请填写原词和指定译文', true);
+      return;
+    }
+    settings.glossary.push({
+      id: `g_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      source,
+      target,
+      scope,
+      enabled: true
+    });
+    $('newTermSource').value = '';
+    $('newTermTarget').value = '';
+    $('newTermScope').value = '';
+    renderGlossaryTable();
+  });
+
+  // Glossary bulk import
+  $('btnBulkImport').addEventListener('click', () => {
+    const raw = $('glossaryBulkText').value.trim();
+    if (!raw) return;
+    const lines = raw.split(/\r?\n/);
+    let added = 0;
+    for (const line of lines) {
+      const cleaned = line.trim();
+      if (!cleaned || cleaned.startsWith('#')) continue;
+      const parts = cleaned.split('=').map((p) => p.trim());
+      if (parts.length >= 2 && parts[0] && parts[1]) {
+        const scope = parts[2] || '';
+        const existing = settings.glossary.find((g) => g.source === parts[0] && (g.scope || '') === scope);
+        if (existing) {
+          existing.target = parts[1];
+          existing.enabled = true;
+        } else {
+          settings.glossary.push({
+            id: `g_${Date.now()}_${added}`,
+            source: parts[0],
+            target: parts[1],
+            scope,
+            enabled: true
+          });
+        }
+        added++;
+      }
+    }
+    renderGlossaryTable();
+    showToast(`已导入 ${added} 条术语（记得点保存）`);
+  });
+
+  // Glossary bulk export
+  $('btnBulkExport').addEventListener('click', () => {
+    const lines = (settings.glossary || []).map((g) =>
+      g.scope ? `${g.source}=${g.target}=${g.scope}` : `${g.source}=${g.target}`
+    );
+    $('glossaryBulkText').value = lines.join('\n');
+    showToast('已导出到文本框');
+  });
+
+  // Style preview live update
+  ['displayMode', 'fontSizeTrans', 'fontSizeOrig', 'colorTrans', 'colorOrig', 'bgOpacity'].forEach(
+    (id) => {
+      $(id).addEventListener('input', updateStylePreview);
+      $(id).addEventListener('change', updateStylePreview);
+    }
+  );
+
+  // Save button
+  $('btnSaveAll').addEventListener('click', () => saveAllSettings());
+
+  // Test ASR connection
+  $('btnTestAsr').addEventListener('click', async () => {
+    const resEl = $('asrTestResult');
+    resEl.className = 'test-msg';
+    resEl.textContent = '正在测试百炼上传凭证与模型权限...';
+    const current = collectSettingsFromForm();
+    const resp = await chrome.runtime.sendMessage({
+      type: 'TEST_ASR_CONNECTION',
+      settings: current
+    });
+    if (resp && resp.ok) {
+      resEl.className = 'test-msg ok';
+      resEl.textContent = `✓ 连接成功 (${resp.info.latencyMs}ms) · 模型: ${resp.info.model}`;
+    } else {
+      resEl.className = 'test-msg err';
+      resEl.textContent = `✕ ${(resp && resp.error) || '连接失败'}`;
+    }
+  });
+
+  // Test Translate connection
+  $('btnTestTranslate').addEventListener('click', async () => {
+    const resEl = $('translateTestResult');
+    resEl.className = 'test-msg';
+    resEl.textContent = '正在发送测试字幕进行翻译...';
+    const current = collectSettingsFromForm();
+    const resp = await chrome.runtime.sendMessage({
+      type: 'TEST_TRANSLATE_CONNECTION',
+      settings: current
+    });
+    if (resp && resp.ok) {
+      resEl.className = 'test-msg ok';
+      resEl.textContent = `✓ 成功 (${resp.info.latencyMs}ms) · 示例译文: ${resp.info.sampleResult}`;
+    } else {
+      resEl.className = 'test-msg err';
+      resEl.textContent = `✕ ${(resp && resp.error) || '连接失败'}`;
+    }
+  });
+}
+
+async function init() {
+  populateStaticOptions();
+  bindEvents();
+
+  const resp = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
+  if (resp && resp.ok && resp.settings) {
+    settings = mergeSettings(resp.settings);
+  }
+  fillFormFromSettings();
+  refreshBillingStats();
+}
+
+init();
