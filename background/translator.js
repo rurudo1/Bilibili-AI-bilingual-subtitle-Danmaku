@@ -6,7 +6,7 @@ import {
   getEffectiveTranslateConfig,
   getTargetLanguagePromptName
 } from '../shared/config-esm.js';
-import { recordLlmUsage } from './usage-tracker.js';
+import { recordLlmUsage, getMonthlyUsage } from './usage-tracker.js';
 
 function matchScope(entryScope, videoMeta) {
   const s = (entryScope || '').trim();
@@ -139,11 +139,29 @@ function extractTranslationMap(rawContent, expectedCount) {
   throw new Error(`无法解析翻译模型返回的 JSON 内容: ${cleaned.slice(0, 260)}`);
 }
 
+function resolveEffectiveReasoningEffort(modelName, configuredEffort, usageKind) {
+  const lower = String(modelName || '').toLowerCase();
+  const effort = String(configuredEffort || '').trim().toLowerCase();
+  // Models that support near-off `minimal` thinking: use `minimal` for danmaku unless user explicitly chose medium/high
+  const supportsMinimal =
+    /gemini-3\.6-flash|gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-3-flash/.test(lower);
+  if (usageKind === 'danmaku' && supportsMinimal && (!effort || effort === 'low')) {
+    return 'minimal';
+  }
+  return effort;
+}
+
 async function callChatCompletions(
   messages,
   settings,
   signal,
-  { useJsonMode = true, useReasoningEffort = true, modelOverride = '', usageKind = 'subtitle' } = {}
+  {
+    useJsonMode = true,
+    useReasoningEffort = true,
+    modelOverride = '',
+    usageKind = 'subtitle',
+    skipBudgetCheck = false
+  } = {}
 ) {
   const cfg = getEffectiveTranslateConfig(settings, modelOverride);
   if (!cfg.baseUrl) {
@@ -156,6 +174,18 @@ async function callChatCompletions(
     throw new Error('尚未配置翻译模型名称。');
   }
 
+  // Monthly budget circuit-breaker: prevent accidental overspending!
+  if (!skipBudgetCheck && settings && settings.enforceBudgetLimit !== false) {
+    const budget = Math.max(0.1, Number(settings.monthlyBudgetUsd) || 10);
+    const monthly = await getMonthlyUsage(undefined, settings);
+    if (monthly && Number(monthly.totalUsd) >= budget) {
+      throw new Error(
+        `已达到本月预算上限 ($${Number(monthly.totalUsd).toFixed(2)} / $${budget.toFixed(2)})，已自动熔断暂停翻译请求（可在「设置→本月账单统计」调整预算或关闭熔断）`
+      );
+    }
+  }
+
+  const effectiveEffort = resolveEffectiveReasoningEffort(cfg.model, cfg.reasoningEffort, usageKind);
   const body = {
     model: cfg.model,
     messages,
@@ -164,8 +194,8 @@ async function callChatCompletions(
   if (useJsonMode) {
     body.response_format = { type: 'json_object' };
   }
-  if (useReasoningEffort && cfg.reasoningEffort) {
-    body.reasoning_effort = cfg.reasoningEffort;
+  if (useReasoningEffort && effectiveEffort) {
+    body.reasoning_effort = effectiveEffort;
   }
 
   const res = await fetch(cfg.baseUrl, {
@@ -189,12 +219,13 @@ async function callChatCompletions(
   if (!res.ok) {
     const errDetail = (json && json.error && json.error.message) || (json && json.message) || text;
     // Some providers reject reasoning_effort on non-reasoning models
-    if (useReasoningEffort && cfg.reasoningEffort && res.status === 400 && /reasoning_effort/i.test(errDetail)) {
+    if (useReasoningEffort && effectiveEffort && res.status === 400 && /reasoning_effort/i.test(errDetail)) {
       return callChatCompletions(messages, settings, signal, {
         useJsonMode,
         useReasoningEffort: false,
         modelOverride,
-        usageKind
+        usageKind,
+        skipBudgetCheck
       });
     }
     // Some OpenAI-compatible providers or models reject response_format: json_object
@@ -203,7 +234,8 @@ async function callChatCompletions(
         useJsonMode: false,
         useReasoningEffort,
         modelOverride,
-        usageKind
+        usageKind,
+        skipBudgetCheck
       });
     }
     throw new Error(`翻译接口报错 (${res.status}): ${String(errDetail).slice(0, 300)}`);
@@ -285,7 +317,12 @@ async function translateSingleBatch(batchCues, contextItems, videoMeta, settings
     if (!transMap.has(i)) missingIndices.push(i);
   }
 
-  if (missingIndices.length > 0 && missingIndices.length < batchCues.length) {
+  // Retry once ONLY if >=2 lines (or >=10% of batch) are missing, avoiding extra paid calls for 1 stray filler line
+  if (
+    missingIndices.length >= 2 &&
+    missingIndices.length < batchCues.length &&
+    missingIndices.length / batchCues.length >= 0.08
+  ) {
     const retryPayload = missingIndices.map((idx) => ({
       id: idx,
       text: batchCues[idx].text
@@ -438,7 +475,7 @@ async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, se
 export async function translateDanmakuSlice({ items, subtitleContext, videoMeta, settings, signal }) {
   if (!Array.isArray(items) || items.length === 0) return {};
 
-  const batchSize = Math.max(10, Math.min(100, Number(settings.danmakuBatchSize) || 45));
+  const batchSize = Math.max(10, Math.min(120, Number(settings.danmakuBatchSize) || 80));
   const concurrency = Math.max(1, Math.min(4, Number(settings.translateConcurrency) || 2));
 
   const batches = [];
@@ -448,46 +485,60 @@ export async function translateDanmakuSlice({ items, subtitleContext, videoMeta,
 
   const dict = {};
   let cursor = 0;
+  let successBatches = 0;
+  let lastError = null;
 
   const workers = Array.from({ length: Math.min(concurrency, batches.length) }, async () => {
     while (true) {
       const idx = cursor++;
       if (idx >= batches.length) break;
       const batch = batches[idx];
-      // Narrow subtitle context to the time span of this danmaku batch (+/- 10s)
+      // Narrow subtitle context to the time span of this danmaku batch (+/- 10s), capped to 25 lines to save tokens
       const minT = Math.min(...batch.map((d) => Number(d.time) || 0)) - 10;
       const maxT = Math.max(...batch.map((d) => Number(d.time) || 0)) + 10;
       const localSubCtx = Array.isArray(subtitleContext)
-        ? subtitleContext.filter((c) => c.end >= minT && c.start <= maxT)
+        ? subtitleContext.filter((c) => c.end >= minT && c.start <= maxT).slice(0, 25)
         : [];
 
-      const translated = await translateDanmakuSingleBatch(
-        batch,
-        localSubCtx,
-        videoMeta,
-        settings,
-        signal
-      );
-      for (const pair of translated) {
-        if (pair.text && pair.trans) {
-          dict[pair.text] = pair.trans;
+      try {
+        const translated = await translateDanmakuSingleBatch(
+          batch,
+          localSubCtx,
+          videoMeta,
+          settings,
+          signal
+        );
+        successBatches++;
+        for (const pair of translated) {
+          if (pair.text && pair.trans) {
+            dict[pair.text] = pair.trans;
+          }
         }
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        lastError = err;
+        // Stop remaining batches immediately if budget cap was hit
+        if (err && /预算上限/.test(err.message || '')) throw err;
       }
     }
   });
 
   await Promise.all(workers);
+  if (successBatches === 0 && lastError) {
+    throw lastError;
+  }
   return dict;
 }
 
 export async function testTranslateConnection(settings) {
   const start = Date.now();
   const sample = [{ start: 0, end: 2, text: '大家好，欢迎一键三连！' }];
+  const testSettings = Object.assign({}, settings, { enforceBudgetLimit: false });
   const translated = await translateSingleBatch(
     sample,
     [],
     { title: '测试视频', desc: '' },
-    settings
+    testSettings
   );
   return {
     ok: true,

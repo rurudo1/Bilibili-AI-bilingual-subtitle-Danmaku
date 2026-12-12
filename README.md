@@ -77,14 +77,16 @@ B 站视频页 (MAIN world page-bridge 截获 playurl / wbi/v2 / seg.so)
 
 ---
 
-## 常见组合参考费用（仅供参考）
+## 常见组合参考费用与省费建议（仅供参考）
 
 | 环节 | 推荐模型 | 参考费用 |
 | --- | --- | --- |
 | 无字幕语音识别（ASR） | 阿里云百炼 `qwen-audio-3.1-asr-flash-filetrans` | 约 < ¥0.1 / 小时音频（按 Token 计费，可用百炼免费额度 / 学生券） |
 | 有字幕视频 | 复用 B 站自带字幕 | **¥0（0 ASR 费用）** |
-| 高网感字幕翻译 | Google AI Studio `gemini-4-neon` (`reasoning_effort: low`) | 约 $3 / $15 per 1M tokens；$10/月约可看几十小时视频 |
-| 高性价比字幕 / 弹幕翻译 | `gemini-4-hydrogen` / `qwen-plus` / `deepseek-chat` | 更低成本，可单独设为「弹幕独立模型」省半价以上 |
+| 高网感字幕翻译 | Google AI Studio `gemini-4-hydrogen`（支持 Free Tier；Paid $1.5 / $7.5）或 `gemini-3.8-flash`（$0.75 / $3.75） | **强烈建议将思考深度设为 `low`**，每批行数设为 `45~60` |
+| 极致省费字幕 / 弹幕独立模型 | `gemini-3.5-flash-lite`（自动切 `minimal` 近乎 0 思考，支持 Free Tier） / `qwen-plus` / `deepseek-chat` | 成本仅 `gemini-4-neon` 的 1/10 ~ 1/40 |
+
+> **省费重要提示**：`gemini-4-neon`（$3 / $15）与 `gemini-4-hydrogen` 默认启用 `high` 深度思考且思考 Token 按输出单价计费，**务必在设置中将思考深度改为 `low`、将「每批翻译字幕行数」调大至 `45~60`**，并为弹幕单独指定更轻量的模型（如 `gemini-3.5-flash-lite`）；同时建议保持「达到月度预算上限自动熔断」开启以防超支。
 
 ---
 

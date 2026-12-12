@@ -271,6 +271,7 @@
     },
     onDanmakuToggle: async (enabledVal) => {
       await updateSettingsPatch({ danmakuEnabled: Boolean(enabledVal) });
+      danmakuManager.failedSlices.clear();
       danmakuManager.mount(overlay.hostEl, settings);
       if (settings.danmakuEnabled) {
         scheduleDanmakuForCurrentTime();
@@ -392,7 +393,7 @@
         ? Config.getDanmakuCacheSignature(settings, currentSnapshot.title)
         : '';
       danmakuManager.mount(overlay.hostEl, settings);
-      if (isEnabled && prevTransSig && nextTransSig && prevTransSig !== nextTransSig) {
+      if (isEnabled && !document.hidden && prevTransSig && nextTransSig && prevTransSig !== nextTransSig) {
         refreshTranslationsFromCacheOrRun();
       }
       if (settings.danmakuEnabled) {
@@ -400,9 +401,13 @@
           danmakuManager.translations.clear();
           danmakuManager.translatedEvents = [];
           danmakuManager.processedSlices.clear();
+          danmakuManager.failedSlices.clear();
           danmakuManager.panelCursor = 0;
         }
-        scheduleDanmakuForCurrentTime();
+        // Only trigger immediate re-translation on the active foreground tab (never burn API calls on hidden tabs!)
+        if (!document.hidden) {
+          scheduleDanmakuForCurrentTime();
+        }
       }
     }
   });
@@ -463,6 +468,9 @@
   function onPlay() {
     if (isEnabled) {
       scheduleForCurrentTime(false);
+    }
+    if (settings.danmakuEnabled) {
+      scheduleDanmakuForCurrentTime();
     }
   }
 
@@ -1135,7 +1143,11 @@
       targetSlices = buildSlicePlan(dur, settings);
     }
     if (sliceIndex < 0 || sliceIndex >= targetSlices.length) return;
-    if (danmakuManager.processedSlices.has(sliceIndex) || danmakuManager.inflightSlices.has(sliceIndex)) {
+    if (
+      danmakuManager.processedSlices.has(sliceIndex) ||
+      danmakuManager.inflightSlices.has(sliceIndex) ||
+      danmakuManager.failedSlices.has(sliceIndex)
+    ) {
       return;
     }
 
@@ -1214,8 +1226,17 @@
           dict: resp.dict
         });
         refreshOverlayBilling();
+      } else if (!resp || !resp.aborted) {
+        // CRITICAL: Mark slice as failed so 350ms timeupdate NEVER enters an infinite paid retry loop!
+        danmakuManager.failedSlices.add(sliceIndex);
+        const errMsg = (resp && resp.error) || '弹幕翻译失败';
+        diag('DANMAKU_SLICE_FAILED', { sliceIndex, err: errMsg });
+        if (/预算上限/.test(errMsg)) {
+          updateUiStatus(errMsg, true);
+        }
       }
     } catch (err) {
+      danmakuManager.failedSlices.add(sliceIndex);
       console.warn(`[BiliQwen] 弹幕切片 ${sliceIndex} 翻译失败:`, err);
     } finally {
       danmakuManager.inflightSlices.delete(sliceIndex);
@@ -1224,6 +1245,10 @@
 
   function scheduleDanmakuForCurrentTime() {
     if (!settings.danmakuEnabled || !currentSnapshot || !currentSnapshot.cid) return;
+    // Never burn paid danmaku LLM calls in hidden background tabs or paused unstarted tabs
+    if (document.hidden) return;
+    if (videoEl && videoEl.paused && videoEl.currentTime < 0.5 && !isEnabled) return;
+
     const dur =
       (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0) ||
       currentSnapshot.duration ||

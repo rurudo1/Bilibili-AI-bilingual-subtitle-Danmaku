@@ -244,6 +244,7 @@
       this.translatedEvents = []; // sorted [{ time, text, trans, color }]
       this.processedSlices = new Set(); // sliceIndex
       this.inflightSlices = new Set();
+      this.failedSlices = new Set(); // Prevent 350ms infinite retry loops on failed slices!
 
       this.observer = null;
       this.observedContainer = null;
@@ -266,6 +267,7 @@
       this.translatedEvents = [];
       this.processedSlices.clear();
       this.inflightSlices.clear();
+      this.failedSlices.clear();
       this.lastPanelTime = -1;
       this.panelCursor = 0;
       this.domSyncActive = false;

@@ -51,7 +51,7 @@
     gemini_aistudio: {
       name: 'Google AI Studio (Gemini OpenAI 兼容)',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-      defaultModel: 'gemini-4-neon',
+      defaultModel: 'gemini-4-hydrogen',
       reuseDashscopeKey: false,
       defaultReasoningEffort: 'low'
     },
@@ -467,7 +467,7 @@ awsl|好可爱=Too cute, I died 😍
     // Target language & batching
     targetLanguage: 'ko',
     customTargetLanguage: '',
-    batchSize: 20,
+    batchSize: 45,
     contextLines: 4,
     translateConcurrency: 2,
     onlyMatchedGlossary: true,
@@ -495,9 +495,9 @@ awsl|好可爱=Too cute, I died 😍
     // Bilingual Danmaku settings
     danmakuEnabled: false,
     danmakuDisplayMode: 'both', // 'inline' | 'panel' | 'both'
-    danmakuMaxPerSec: 1.5,
+    danmakuMaxPerSec: 0.8,
     danmakuMinWeight: 1,
-    danmakuBatchSize: 45,
+    danmakuBatchSize: 80,
     danmakuUseStaticDict: true,
     danmakuStaticDictText: DEFAULT_DANMAKU_STATIC_PRESETS.ko,
     danmakuStaticDictByLang: {},
@@ -507,6 +507,7 @@ awsl|好可爱=Too cute, I died 😍
 
     // Billing / budget tracking
     monthlyBudgetUsd: 10,
+    enforceBudgetLimit: true, // Hard-stop translation requests when monthly USD reaches budget
     customPriceInputPerM: '', // Optional override USD per 1M input tokens
     customPriceOutputPerM: '', // Optional override USD per 1M output tokens
 

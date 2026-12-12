@@ -111,9 +111,11 @@
               <span>翻译模型名称</span>
               <input type="text" id="translateModel" list="translateModelList" placeholder="qwen-plus" />
               <datalist id="translateModelList">
-                <option value="gemini-4-neon"></option>
                 <option value="gemini-4-hydrogen"></option>
+                <option value="gemini-4-neon"></option>
                 <option value="gemini-3.8-flash"></option>
+                <option value="gemini-3.6-flash"></option>
+                <option value="gemini-3.5-flash-lite"></option>
                 <option value="qwen-plus"></option>
                 <option value="qwen-flash"></option>
                 <option value="qwen-turbo"></option>
@@ -150,15 +152,18 @@
             </label>
 
             <label class="field">
-              <span>思考深度 (reasoning_effort · Gemini 4 强烈建议选 low 省费)</span>
+              <span>思考深度 (reasoning_effort · Gemini 4 务必选 low，否则默认 high 极贵)</span>
               <select id="translateReasoningEffort">
                 <option value="">不传（使用模型默认）</option>
-                <option value="low">low（推荐·Gemini 4 省 50%+ 思考费且快）</option>
-                <option value="minimal">minimal（最低思考）</option>
+                <option value="low">low（Gemini 4 强烈推荐·省 50%+ 思考费）</option>
+                <option value="minimal">minimal（近乎关闭思考·适合 Gemini 3.5/3.6 Flash）</option>
                 <option value="medium">medium（中等思考）</option>
-                <option value="high">high（深度思考·较贵）</option>
+                <option value="high">high（深度思考·费用最高）</option>
               </select>
             </label>
+          </div>
+          <div id="geminiThinkingWarn" class="warn-banner hidden" style="margin-top: 12px; margin-bottom: 0;">
+            ⚠️ 检测到正在使用 Gemini 4 且未设置「思考深度」：Gemini 4 默认启用 <strong>High 思考</strong>（思考 Token 按输出单价 $7.5~$15/1M 计费，费用极高），强烈建议上面选 <strong>low</strong>！
           </div>
 
           <div class="test-bar">
@@ -188,8 +193,8 @@
 
             <label class="field">
               <span>每批翻译字幕行数 (Batch Size)</span>
-              <input type="number" id="batchSize" min="5" max="80" step="1" />
-              <small>推荐 15~25 行：上下文连贯且不易漏行</small>
+              <input type="number" id="batchSize" min="5" max="100" step="5" />
+              <small>推荐 40~60 行（大幅减少请求次数与重复 System Prompt / 思考 Token 消耗）</small>
             </label>
 
             <label class="field">
@@ -273,8 +278,8 @@
 
             <label class="field">
               <span>每秒精选弹幕上限</span>
-              <input type="number" id="danmakuMaxPerSec" min="0.5" max="5" step="0.5" />
-              <small>推荐 1 ~ 1.5 条/秒，防止画面糊死且极省 Token</small>
+              <input type="number" id="danmakuMaxPerSec" min="0.2" max="5" step="0.1" />
+              <small>推荐 0.5 ~ 1.0 条/秒，防止画面糊死且大幅省 Token</small>
             </label>
 
             <label class="field">
@@ -285,14 +290,14 @@
 
             <label class="field">
               <span>每批翻译弹幕条数</span>
-              <input type="number" id="danmakuBatchSize" min="10" max="100" step="5" />
-              <small>推荐 40~60 条/批</small>
+              <input type="number" id="danmakuBatchSize" min="10" max="120" step="10" />
+              <small>推荐 70~100 条/批，减少请求次数与思考开销</small>
             </label>
 
             <label class="field span-2">
-              <span>弹幕独立模型覆盖（可选，留空则复用字幕翻译模型）</span>
-              <input type="text" id="danmakuCustomModel" list="translateModelList" placeholder="留空复用主模型；例如字幕用 gemini-4-neon，此处填 gemini-4-hydrogen 省半价" />
-              <small>复用同一服务商 Base URL 与 API Key，可单独指定更便宜的模型翻弹幕</small>
+              <span>弹幕独立模型覆盖（强烈建议填便宜模型！留空则复用字幕模型）</span>
+              <input type="text" id="danmakuCustomModel" list="translateModelList" placeholder="例如填 gemini-3.5-flash-lite（近乎 0 思考省 90%）或 gemini-4-hydrogen" />
+              <small>复用同一服务商 Base URL 与 API Key；填 gemini-3.5-flash-lite / gemini-3.6-flash 会自动切 minimal 思考</small>
             </label>
           </div>
         </div>
@@ -525,7 +530,7 @@
             <label class="field">
               <span>每月预算上限 (USD)</span>
               <input type="number" id="monthlyBudgetUsd" min="1" max="1000" step="1" />
-              <small>默认 $10，仅用于进度条提醒，不会强行中断</small>
+              <small>默认 $10，配合下方熔断开关可防止意外超支</small>
             </label>
 
             <label class="field">
@@ -537,6 +542,12 @@
             <label class="field">
               <span>覆盖输出单价 ($ / 1M tokens)</span>
               <input type="number" id="customPriceOutputPerM" min="0" step="0.01" placeholder="留空使用内置价目表" />
+            </label>
+          </div>
+          <div class="check-row" style="margin-top: 12px;">
+            <label class="checkbox">
+              <input type="checkbox" id="enforceBudgetLimit" />
+              <span>达到月度预算上限时自动熔断暂停翻译请求（强烈建议开启，防止意外扣超）</span>
             </label>
           </div>
         </div>

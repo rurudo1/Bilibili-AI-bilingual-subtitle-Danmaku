@@ -130,6 +130,7 @@ export function estimateTextTokens(text) {
 
 export function extractTokenCounts(usage, fallbackInputText = '', fallbackOutputText = '') {
   let promptTokens = 0;
+  let cachedTokens = 0;
   let outputTokens = 0;
   let estimatedTokens = false;
 
@@ -139,6 +140,13 @@ export function extractTokenCounts(usage, fallbackInputText = '', fallbackOutput
       Number(usage.input_tokens) ||
       Number(usage.promptTokenCount) ||
       0;
+
+    cachedTokens =
+      Number(usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) ||
+      Number(usage.cached_tokens) ||
+      Number(usage.cachedContentTokenCount) ||
+      0;
+    if (cachedTokens > promptTokens) cachedTokens = promptTokens;
 
     const rawCompletion =
       Number(usage.completion_tokens) ||
@@ -179,12 +187,23 @@ export function extractTokenCounts(usage, fallbackInputText = '', fallbackOutput
     estimatedTokens = true;
   }
 
-  return { promptTokens, outputTokens, estimatedTokens };
+  return { promptTokens, cachedTokens, outputTokens, estimatedTokens };
 }
 
-export function calculateCostUsd(promptTokens, billableOutputTokens, modelName, settings, fallbackModelName = '') {
+export function calculateCostUsd(
+  promptTokens,
+  billableOutputTokens,
+  modelName,
+  settings,
+  fallbackModelName = '',
+  cachedTokens = 0
+) {
   const price = resolveModelPricing(modelName, settings, fallbackModelName);
-  const inCost = (Math.max(0, Number(promptTokens) || 0) / 1_000_000) * price.input;
+  const totalIn = Math.max(0, Number(promptTokens) || 0);
+  const cached = Math.min(totalIn, Math.max(0, Number(cachedTokens) || 0));
+  const uncached = totalIn - cached;
+  // Implicit cached tokens are ~5%-10% of input price on Gemini 4 / modern APIs; use 10% conservatively
+  const inCost = (uncached / 1_000_000) * price.input + (cached / 1_000_000) * (price.input * 0.1);
   const outCost = (Math.max(0, Number(billableOutputTokens) || 0) / 1_000_000) * price.output;
   return {
     usd: inCost + outCost,
@@ -286,7 +305,7 @@ export function recordLlmUsage({
   fallbackInputText = '',
   fallbackOutputText = ''
 }) {
-  const { promptTokens, outputTokens, estimatedTokens } = extractTokenCounts(
+  const { promptTokens, cachedTokens, outputTokens, estimatedTokens } = extractTokenCounts(
     usage,
     fallbackInputText,
     fallbackOutputText
@@ -295,7 +314,7 @@ export function recordLlmUsage({
   if (promptTokens <= 0 && outputTokens <= 0) return Promise.resolve();
 
   const modelKey = String(model || responseModel || 'unknown').trim() || 'unknown';
-  const { usd } = calculateCostUsd(promptTokens, outputTokens, modelKey, settings, responseModel);
+  const { usd } = calculateCostUsd(promptTokens, outputTokens, modelKey, settings, responseModel, cachedTokens);
   const monthKey = getCurrentMonthKey();
 
   return serializeWrite(async () => {

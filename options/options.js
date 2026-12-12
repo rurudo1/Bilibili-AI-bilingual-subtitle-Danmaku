@@ -85,6 +85,12 @@ function syncConditionalVisibility() {
   $('dashscopeCustomUrlWrap').classList.toggle('hidden', $('dashscopeRegion').value !== 'custom');
   $('translateKeyWrap').classList.toggle('hidden', $('translateReuseDashscopeKey').checked);
   $('customLangWrap').classList.toggle('hidden', $('targetLanguage').value !== 'custom');
+  const warnEl = $('geminiThinkingWarn');
+  if (warnEl) {
+    const model = ($('translateModel').value || '').toLowerCase();
+    const effort = $('translateReasoningEffort').value || '';
+    warnEl.classList.toggle('hidden', !(model.includes('gemini-4') && !effort));
+  }
 }
 
 function fillFormFromSettings() {
@@ -142,6 +148,7 @@ function fillFormFromSettings() {
 
   $('displayMode').value = settings.displayMode || 'bilingual_trans_top';
   $('monthlyBudgetUsd').value = settings.monthlyBudgetUsd ?? 10;
+  $('enforceBudgetLimit').checked = settings.enforceBudgetLimit !== false;
   $('customPriceInputPerM').value = settings.customPriceInputPerM ?? '';
   $('customPriceOutputPerM').value = settings.customPriceOutputPerM ?? '';
   $('fontSizeTrans').value = settings.fontSizeTrans || 24;
@@ -233,6 +240,7 @@ function collectSettingsFromForm() {
 
     displayMode: $('displayMode').value,
     monthlyBudgetUsd: Number($('monthlyBudgetUsd').value) || 10,
+    enforceBudgetLimit: $('enforceBudgetLimit').checked,
     customPriceInputPerM: $('customPriceInputPerM').value.trim(),
     customPriceOutputPerM: $('customPriceOutputPerM').value.trim(),
     fontSizeTrans: Number($('fontSizeTrans').value) || 24,
@@ -519,6 +527,8 @@ function bindEvents() {
   $('dashscopeRegion').addEventListener('change', syncConditionalVisibility);
   $('translateReuseDashscopeKey').addEventListener('change', syncConditionalVisibility);
   $('targetLanguage').addEventListener('change', syncConditionalVisibility);
+  $('translateModel').addEventListener('input', syncConditionalVisibility);
+  $('translateReasoningEffort').addEventListener('change', syncConditionalVisibility);
 
   // Preset switch auto-fills baseUrl, model, reuseKey & reasoningEffort
   $('translatePreset').addEventListener('change', () => {
