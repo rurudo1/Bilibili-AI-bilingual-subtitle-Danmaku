@@ -38,6 +38,8 @@ export const MODEL_PRICING_USD_PER_M = [
   // DeepSeek
   { match: 'deepseek-reasoner', input: 0.55, output: 2.19 },
   { match: 'deepseek-r1', input: 0.55, output: 2.19 },
+  { match: 'deepseek-v4.1-flash', input: 0.14, output: 0.42 },
+  { match: 'deepseek-v4-pro', input: 0.42, output: 1.68 },
   { match: 'deepseek-chat', input: 0.27, output: 1.1 },
   { match: 'deepseek-v3', input: 0.27, output: 1.1 },
   { match: 'deepseek-v4', input: 0.27, output: 1.1 },

@@ -878,7 +878,11 @@ function bindEvents() {
             resp.info.responseModel && resp.info.responseModel !== resp.info.model
               ? `${resp.info.model} → ${resp.info.responseModel}`
               : resp.info.model;
-          resEl.textContent = `✓ 成功 (${resp.info.latencyMs}ms) · 实际模型: ${usedModel} (思考: ${resp.info.reasoningEffort}) · 示例译文: ${resp.info.sampleResult}`;
+          const tokStr =
+            resp.info.outputTokens > 0
+              ? ` · Token: 入${resp.info.promptTokens}/出${resp.info.outputTokens}`
+              : '';
+          resEl.textContent = `✓ 成功 (${resp.info.latencyMs}ms) · 实际模型: ${usedModel} (思考: ${resp.info.reasoningEffort}${tokStr}) · 示例译文: ${resp.info.sampleResult}`;
         } else {
           resEl.className = 'test-msg err';
           resEl.textContent = `✕ ${(resp && resp.error) || '连接失败'}`;

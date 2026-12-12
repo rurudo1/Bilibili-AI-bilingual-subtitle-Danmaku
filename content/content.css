@@ -281,14 +281,40 @@
 }
 
 .bq-slice-chip.bq-st-slicing,
-.bq-slice-chip.bq-st-asr {
+.bq-slice-chip.bq-st-asr,
+.bq-slice-chip.bq-st-loading_seg {
   background: #3b82f6;
   animation: bq-pulse 1.2s infinite ease-in-out;
+}
+
+.bq-slice-chip.bq-st-waiting_seg {
+  background: #d97706;
 }
 
 .bq-slice-chip.bq-st-translating {
   background: #8b5cf6;
   animation: bq-pulse 1.2s infinite ease-in-out;
+}
+
+.bq-dm-slices-wrap {
+  margin-top: -2px;
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.bq-dm-status-line {
+  margin-top: 5px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: #9ca3af;
+  word-break: break-word;
+}
+
+.bq-dm-status-line.bq-dm-err {
+  color: #fca5a5;
 }
 
 .bq-slice-chip.bq-st-ready {

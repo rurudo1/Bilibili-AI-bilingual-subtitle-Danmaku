@@ -245,6 +245,7 @@
       this.processedSlices = new Set(); // sliceIndex
       this.inflightSlices = new Set();
       this.failedSlices = new Map(); // sliceIndex -> { attempts, retryAfterMs, permanent }
+      this.sliceStates = new Map(); // sliceIndex -> { status, batchProgress, itemCount, elapsedMs, model, error, cached }
 
       this.observer = null;
       this.observedContainer = null;
@@ -268,6 +269,7 @@
       this.processedSlices.clear();
       this.inflightSlices.clear();
       this.failedSlices.clear();
+      this.sliceStates.clear();
       this.lastPanelTime = -1;
       this.panelCursor = 0;
       this.domSyncActive = false;

@@ -152,11 +152,27 @@ function resolveEffectiveReasoningEffort(modelName, configuredEffort, usageKind)
   return effort;
 }
 
-function shouldDisableDashScopeThinking(baseUrl, modelName, usageKind) {
-  if (usageKind !== 'danmaku') return false;
+function resolveDanmakuNoThinkMode(baseUrl, modelName, usageKind) {
+  if (usageKind !== 'danmaku') return null;
   const url = String(baseUrl || '').toLowerCase();
   const model = String(modelName || '').toLowerCase();
-  return url.includes('dashscope') && model.includes('qwen') && !model.includes('qwen-mt');
+  if (!model) return null;
+
+  // DashScope / Bailian (Beijing, Singapore, Coding Plan, etc.) hybrid thinking models:
+  // Qwen3 / Qwen3.5 / qwen-flash / DeepSeek V3.1+ / DeepSeek V4 / V4.1 Flash / GLM / Kimi
+  if (url.includes('dashscope') || url.includes('aliyuncs.com')) {
+    if (model.includes('qwen-mt') || model.includes('deepseek-r1') || model.includes('qwq')) {
+      return null;
+    }
+    return 'dashscope_enable_thinking_false';
+  }
+
+  // Official DeepSeek API / compatible relays for DeepSeek V3.1+ / V4 / V4.1 hybrid models
+  if (/deepseek-v4|deepseek-v3\.[12]|deepseek-chat/.test(model)) {
+    return 'thinking_disabled_obj';
+  }
+
+  return null;
 }
 
 function createTimedSignal(parentSignal, timeoutMs) {
@@ -243,7 +259,7 @@ async function callChatCompletions(
   }
 
   const effectiveEffort = resolveEffectiveReasoningEffort(cfg.model, cfg.reasoningEffort, usageKind);
-  const disableDashThinking = useDisableThinking && shouldDisableDashScopeThinking(cfg.baseUrl, cfg.model, usageKind);
+  const noThinkMode = useDisableThinking ? resolveDanmakuNoThinkMode(cfg.baseUrl, cfg.model, usageKind) : null;
   const body = {
     model: cfg.model,
     messages,
@@ -252,11 +268,13 @@ async function callChatCompletions(
   if (useJsonMode) {
     body.response_format = { type: 'json_object' };
   }
-  if (useReasoningEffort && effectiveEffort) {
+  if (useReasoningEffort && effectiveEffort && !noThinkMode) {
     body.reasoning_effort = effectiveEffort;
   }
-  if (disableDashThinking) {
+  if (noThinkMode === 'dashscope_enable_thinking_false') {
     body.enable_thinking = false;
+  } else if (noThinkMode === 'thinking_disabled_obj') {
+    body.thinking = { type: 'disabled' };
   }
 
   // Per-request timeout guard (45s for danmaku, 90s for subtitles) so a hung API call never stalls a slice forever
@@ -307,8 +325,8 @@ async function callChatCompletions(
         rateLimitRetries: rateLimitRetries + 1
       });
     }
-    // Some older Qwen models on DashScope reject enable_thinking
-    if (disableDashThinking && res.status === 400 && /enable_thinking/i.test(errDetail)) {
+    // Some models/endpoints reject enable_thinking or thinking:{type:"disabled"}
+    if (noThinkMode && res.status === 400 && /enable_thinking|thinking/i.test(errDetail)) {
       return callChatCompletions(messages, settings, signal, {
         useJsonMode,
         useReasoningEffort,
@@ -375,15 +393,19 @@ async function callChatCompletions(
     throw new Error(`翻译接口返回空内容: ${text.slice(0, 260)}`);
   }
   if (returnMeta) {
+    const effortLabel =
+      noThinkMode === 'dashscope_enable_thinking_false'
+        ? '已关闭(enable_thinking=false)'
+        : noThinkMode === 'thinking_disabled_obj'
+          ? '已关闭(thinking=disabled)'
+          : useReasoningEffort
+            ? effectiveEffort
+            : '';
     return {
       content,
       model: cfg.model,
       responseModel: (json && json.model) || '',
-      reasoningEffort: disableDashThinking
-        ? '已关闭(enable_thinking=false)'
-        : useReasoningEffort
-          ? effectiveEffort
-          : '',
+      reasoningEffort: effortLabel,
       usage: usagePayload
     };
   }
@@ -697,12 +719,19 @@ export async function testDanmakuConnection(settings) {
   );
 
   const transMap = extractTranslationMap(meta.content, 1);
+  const u = meta.usage || {};
+  const promptTok = Number(u.prompt_tokens || u.input_tokens || u.promptTokenCount || 0);
+  const totalTok = Number(u.total_tokens || u.totalTokenCount || 0);
+  const rawComp = Number(u.completion_tokens || u.output_tokens || u.candidatesTokenCount || 0);
+  const outTok = Math.max(rawComp, totalTok > promptTok ? totalTok - promptTok : 0);
   return {
     ok: true,
     latencyMs: Date.now() - start,
     model: meta.model,
     responseModel: meta.responseModel,
     reasoningEffort: meta.reasoningEffort || '默认/不传',
+    promptTokens: promptTok,
+    outputTokens: outTok,
     sampleInput: sampleItems[0].text,
     sampleResult: transMap.get(0) || ''
   };

@@ -33,6 +33,10 @@
       this.modeSelect = null;
       this.dmCheckbox = null;
       this.dmModeSelect = null;
+      this.dmSlicesWrap = null;
+      this.dmSlicesInfoEl = null;
+      this.dmSlicesBarEl = null;
+      this.dmStatusLineEl = null;
       this.billingFootEl = null;
 
       this.settings = null;
@@ -240,6 +244,27 @@
       dmRow.appendChild(dmLbl);
       dmRow.appendChild(this.dmModeSelect);
 
+      // Danmaku slices progress (mirrors subtitle slice chips)
+      this.dmSlicesWrap = document.createElement('div');
+      this.dmSlicesWrap.className = 'bq-dm-slices-wrap';
+      this.dmSlicesWrap.style.display = 'none';
+      const dmSlicesLabel = document.createElement('div');
+      dmSlicesLabel.className = 'bq-slices-label';
+      const dmLblLeft = document.createElement('span');
+      dmLblLeft.textContent = '弹幕切片进度（点击可触发/重试）';
+      this.dmSlicesInfoEl = document.createElement('span');
+      this.dmSlicesInfoEl.textContent = '0/0';
+      dmSlicesLabel.appendChild(dmLblLeft);
+      dmSlicesLabel.appendChild(this.dmSlicesInfoEl);
+      this.dmSlicesBarEl = document.createElement('div');
+      this.dmSlicesBarEl.className = 'bq-slices-bar';
+      this.dmStatusLineEl = document.createElement('div');
+      this.dmStatusLineEl.className = 'bq-dm-status-line';
+      this.dmStatusLineEl.textContent = '弹幕待机中';
+      this.dmSlicesWrap.appendChild(dmSlicesLabel);
+      this.dmSlicesWrap.appendChild(this.dmSlicesBarEl);
+      this.dmSlicesWrap.appendChild(this.dmStatusLineEl);
+
       // Action buttons
       const actionsRow = document.createElement('div');
       actionsRow.className = 'bq-actions-row';
@@ -269,6 +294,7 @@
       this.panelEl.appendChild(slicesWrap);
       this.panelEl.appendChild(selectRow);
       this.panelEl.appendChild(dmRow);
+      this.panelEl.appendChild(this.dmSlicesWrap);
       this.panelEl.appendChild(actionsRow);
 
       this.billingFootEl = document.createElement('div');
@@ -359,6 +385,9 @@
       }
       if (this.dmCheckbox) {
         this.dmCheckbox.checked = Boolean(settings.danmakuEnabled);
+      }
+      if (this.dmSlicesWrap) {
+        this.dmSlicesWrap.style.display = settings.danmakuEnabled ? 'block' : 'none';
       }
       if (this.dmModeSelect && settings.danmakuDisplayMode) {
         this.dmModeSelect.value = settings.danmakuDisplayMode;
@@ -544,6 +573,84 @@
           if (this.callbacks.onSliceClick) this.callbacks.onSliceClick(s.index);
         });
         this.slicesBarEl.appendChild(chip);
+      }
+    }
+
+    renderDanmakuSlices(slices, dmSliceStates, currentSliceIndex, enabled) {
+      if (!this.dmSlicesWrap || !this.dmSlicesBarEl) return;
+      this.dmSlicesWrap.style.display = enabled ? 'block' : 'none';
+      if (!enabled) return;
+
+      const list = Array.isArray(slices) ? slices : [];
+      const total = list.length;
+      let readyCount = 0;
+      let busyDesc = '';
+      let errorDesc = '';
+      let latestReadyDesc = '';
+
+      for (const s of list) {
+        const st = dmSliceStates && dmSliceStates.get(s.index);
+        if (!st) continue;
+        if (st.status === 'ready') {
+          readyCount++;
+          if (s.index === currentSliceIndex || !latestReadyDesc) {
+            const secStr = st.cached
+              ? '缓存秒出'
+              : st.elapsedMs > 0
+                ? `${(st.elapsedMs / 1000).toFixed(1)}s`
+                : '0 Token';
+            const modelStr = st.model ? ` · ${st.model}` : '';
+            latestReadyDesc = `弹幕片 ${s.index + 1} 已就绪（${st.itemCount || 0}条 · ${secStr}${modelStr}）`;
+          }
+        } else if (st.status === 'translating') {
+          const batchStr = st.batchProgress ? ` 批 ${st.batchProgress}` : '';
+          const modelStr = st.model ? ` (${st.model})` : '';
+          if (!busyDesc) {
+            busyDesc = `弹幕片 ${s.index + 1}${batchStr} 翻译中 · ${st.itemCount || 0}条${modelStr}...`;
+          }
+        } else if (st.status === 'loading_seg' && !busyDesc) {
+          busyDesc = `弹幕片 ${s.index + 1} 拉取 B 站弹幕分段中...`;
+        } else if (st.status === 'waiting_seg' && !busyDesc) {
+          busyDesc = `弹幕片 ${s.index + 1} 等待 B 站加载 6 分钟分段...`;
+        } else if (st.status === 'error' && !errorDesc) {
+          errorDesc = `弹幕片 ${s.index + 1} 失败：${st.error || '点击重试'}`;
+        }
+      }
+
+      if (this.dmSlicesInfoEl) {
+        this.dmSlicesInfoEl.textContent = `${readyCount}/${total} 片就绪`;
+      }
+
+      this.dmSlicesBarEl.innerHTML = '';
+      for (const s of list) {
+        const st = (dmSliceStates && dmSliceStates.get(s.index)) || { status: 'idle' };
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = `bq-slice-chip bq-st-${st.status}`;
+        if (s.index === currentSliceIndex) {
+          chip.classList.add('bq-st-current');
+        }
+        chip.textContent = String(s.index + 1);
+        const statusTextMap = {
+          idle: '待机（进入前一片后自动预载）',
+          loading_seg: '拉取 B 站 seg.so 弹幕分段中',
+          waiting_seg: '等待 B 站加载该 6 分钟弹幕分段',
+          translating: `翻译中${st.batchProgress ? `（批 ${st.batchProgress}）` : ''}${st.model ? ` · ${st.model}` : ''}`,
+          ready: `已就绪（${st.itemCount || 0} 条${st.elapsedMs ? ` · ${(st.elapsedMs / 1000).toFixed(1)}s` : st.cached ? ' · 缓存' : ''}）`,
+          error: `失败: ${st.error || '点击重试'}`
+        };
+        chip.title = `弹幕片 ${s.index + 1} (${formatTimeShort(s.nomStart)} - ${formatTimeShort(s.nomEnd)})\n状态: ${statusTextMap[st.status] || st.status}`;
+        chip.addEventListener('click', () => {
+          if (this.callbacks.onDanmakuSliceClick) this.callbacks.onDanmakuSliceClick(s.index);
+        });
+        this.dmSlicesBarEl.appendChild(chip);
+      }
+
+      if (this.dmStatusLineEl) {
+        const isErr = Boolean(!busyDesc && errorDesc);
+        this.dmStatusLineEl.classList.toggle('bq-dm-err', isErr);
+        this.dmStatusLineEl.textContent =
+          busyDesc || errorDesc || latestReadyDesc || (total > 0 ? '弹幕待机中（播放后自动按片翻译）' : '等待视频时长信息...');
       }
     }
 

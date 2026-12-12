@@ -309,6 +309,7 @@
       await updateSettingsPatch({ danmakuEnabled: Boolean(enabledVal) });
       danmakuManager.failedSlices.clear();
       danmakuManager.mount(overlay.hostEl, settings);
+      renderDanmakuSlicesUi();
       if (settings.danmakuEnabled) {
         scheduleDanmakuForCurrentTime();
       }
@@ -325,6 +326,12 @@
         isEnabled = true;
       }
       ensureSliceReady(idx, { forceRetry: true });
+    },
+    onDanmakuSliceClick: (idx) => {
+      if (!settings.danmakuEnabled) return;
+      danmakuManager.failedSlices.delete(idx);
+      danmakuManager.processedSlices.delete(idx);
+      ensureDanmakuSliceReady(idx, null, { force: true });
     },
     onRetranslate: async () => {
       if (!currentVideoKey) return;
@@ -346,7 +353,11 @@
       inFlightSlices.clear();
       sliceStates.clear();
       mergedCues = [];
+      danmakuManager.processedSlices.clear();
+      danmakuManager.failedSlices.clear();
+      danmakuManager.sliceStates.clear();
       overlay.renderCue(null);
+      renderDanmakuSlicesUi();
       updateUiStatus('已清除当前视频缓存');
     },
     onOpenOptions: () => {
@@ -354,9 +365,11 @@
     },
     onMounted: () => {
       refreshOverlayBilling();
+      renderDanmakuSlicesUi();
     },
     onPanelOpen: () => {
       refreshOverlayBilling();
+      renderDanmakuSlicesUi();
     },
     onCopyDiagLog: async () => {
       const header = [
@@ -438,12 +451,16 @@
           danmakuManager.translatedEvents = [];
           danmakuManager.processedSlices.clear();
           danmakuManager.failedSlices.clear();
+          danmakuManager.sliceStates.clear();
           danmakuManager.panelCursor = 0;
         }
+        renderDanmakuSlicesUi();
         // Only trigger immediate re-translation on the active foreground tab (never burn API calls on hidden tabs!)
         if (!document.hidden) {
           scheduleDanmakuForCurrentTime();
         }
+      } else {
+        renderDanmakuSlicesUi();
       }
     }
   });
@@ -1170,7 +1187,29 @@
     }
   }
 
-  async function ensureDanmakuSliceReady(sliceIndex, subtitleContextOverride) {
+  function getEffectiveDanmakuSlices() {
+    if (slices.length) return slices;
+    const dur =
+      (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0) ||
+      (currentSnapshot && currentSnapshot.duration) ||
+      0;
+    return dur > 0 ? buildSlicePlan(dur, settings) : [];
+  }
+
+  function renderDanmakuSlicesUi() {
+    const dmSlices = getEffectiveDanmakuSlices();
+    const t = videoEl ? videoEl.currentTime : 0;
+    let curIdx = 0;
+    for (let i = 0; i < dmSlices.length; i++) {
+      if (t < dmSlices[i].nomEnd || dmSlices[i].isLast) {
+        curIdx = i;
+        break;
+      }
+    }
+    overlay.renderDanmakuSlices(dmSlices, danmakuManager.sliceStates, curIdx, Boolean(settings.danmakuEnabled));
+  }
+
+  async function ensureDanmakuSliceReady(sliceIndex, subtitleContextOverride, opts = {}) {
     if (!settings.danmakuEnabled || !currentSnapshot || !currentSnapshot.cid) return;
     const mySession = sessionId;
 
@@ -1184,20 +1223,34 @@
       targetSlices = buildSlicePlan(dur, settings);
     }
     if (sliceIndex < 0 || sliceIndex >= targetSlices.length) return;
-    if (danmakuManager.processedSlices.has(sliceIndex) || danmakuManager.inflightSlices.has(sliceIndex)) {
+    if (danmakuManager.inflightSlices.has(sliceIndex)) {
+      return;
+    }
+    if (!opts.force && danmakuManager.processedSlices.has(sliceIndex)) {
       return;
     }
     const failInfo = danmakuManager.failedSlices.get(sliceIndex);
-    if (failInfo) {
+    if (!opts.force && failInfo) {
       if (failInfo.permanent || Date.now() < failInfo.retryAfterMs) {
         return;
       }
     }
 
     const tCfg = Config.getEffectiveDanmakuTranslateConfig(settings);
-    if (!tCfg.apiKey) return;
+    if (!tCfg.apiKey) {
+      danmakuManager.sliceStates.set(sliceIndex, {
+        status: 'error',
+        error: '未配置弹幕翻译 API Key',
+        model: tCfg.model
+      });
+      renderDanmakuSlicesUi();
+      return;
+    }
 
     danmakuManager.inflightSlices.add(sliceIndex);
+    danmakuManager.sliceStates.set(sliceIndex, { status: 'loading_seg', model: tCfg.model });
+    renderDanmakuSlicesUi();
+
     const slice = targetSlices[sliceIndex];
     const dmSig = Config.getDanmakuCacheSignature(settings, currentSnapshot.title);
     const dmKey = Cache.makeDanmakuKey(currentVideoKey, dmSig, sliceIndex);
@@ -1211,6 +1264,12 @@
           permanent: false,
           reason: 'seg_pending'
         });
+        danmakuManager.sliceStates.set(sliceIndex, {
+          status: 'waiting_seg',
+          error: '等待 B 站加载该 6 分钟分段',
+          model: tCfg.model
+        });
+        renderDanmakuSlicesUi();
         return;
       }
       const prev = danmakuManager.failedSlices.get(sliceIndex);
@@ -1224,6 +1283,12 @@
         permanent: isFatal || attempts > maxRetries,
         reason: String(errMsg || '')
       });
+      danmakuManager.sliceStates.set(sliceIndex, {
+        status: 'error',
+        error: String(errMsg || '弹幕翻译失败'),
+        model: tCfg.model
+      });
+      renderDanmakuSlicesUi();
       diag('DANMAKU_SLICE_FAILED', {
         sliceIndex,
         attempts,
@@ -1257,13 +1322,21 @@
       );
 
       // Check IndexedDB cache for translated danmaku dict
-      const cached = await Cache.getDanmakuSlice(dmKey);
+      const cached = opts.force ? null : await Cache.getDanmakuSlice(dmKey);
       if (mySession !== sessionId) return;
 
       if (cached && cached.dict) {
         danmakuManager.applyTranslations(cached.dict, selectedEvents);
         danmakuManager.processedSlices.add(sliceIndex);
         danmakuManager.failedSlices.delete(sliceIndex);
+        danmakuManager.sliceStates.set(sliceIndex, {
+          status: 'ready',
+          itemCount: Object.keys(cached.dict).length,
+          elapsedMs: 0,
+          cached: true,
+          model: tCfg.model
+        });
+        renderDanmakuSlicesUi();
         return;
       }
 
@@ -1271,6 +1344,14 @@
         danmakuManager.applyTranslations({}, selectedEvents);
         danmakuManager.processedSlices.add(sliceIndex);
         danmakuManager.failedSlices.delete(sliceIndex);
+        danmakuManager.sliceStates.set(sliceIndex, {
+          status: 'ready',
+          itemCount: selectedEvents.length,
+          elapsedMs: 0,
+          cached: false,
+          model: tCfg.model
+        });
+        renderDanmakuSlicesUi();
         return;
       }
 
@@ -1316,6 +1397,14 @@
 
       for (let bIdx = 0; bIdx < batches.length; bIdx++) {
         if (mySession !== sessionId) return;
+        danmakuManager.sliceStates.set(sliceIndex, {
+          status: 'translating',
+          batchProgress: `${bIdx + 1}/${batches.length}`,
+          itemCount: llmItems.length,
+          model: tCfg.model
+        });
+        renderDanmakuSlicesUi();
+
         const batch = batches[bIdx];
         const minT = Math.min(...batch.map((d) => Number(d.time) || 0)) - 10;
         const maxT = Math.max(...batch.map((d) => Number(d.time) || 0)) + 10;
@@ -1357,8 +1446,17 @@
 
       if (mySession !== sessionId) return;
       if (okBatches > 0) {
+        const elapsedMs = Date.now() - startedAt;
         danmakuManager.processedSlices.add(sliceIndex);
         danmakuManager.failedSlices.delete(sliceIndex);
+        danmakuManager.sliceStates.set(sliceIndex, {
+          status: 'ready',
+          itemCount: llmItems.length,
+          elapsedMs,
+          cached: false,
+          model: tCfg.model
+        });
+        renderDanmakuSlicesUi();
         await Cache.putDanmakuSlice({
           key: dmKey,
           videoKey: currentVideoKey,
@@ -1369,11 +1467,14 @@
           sliceIndex,
           items: llmItems.length,
           batches: `${okBatches}/${batches.length}`,
-          elapsedMs: Date.now() - startedAt,
+          elapsedMs,
           model: tCfg.model
         });
       } else if (!wasAborted) {
         recordSliceFailure(lastErrMsg || '弹幕翻译失败');
+      } else {
+        danmakuManager.sliceStates.set(sliceIndex, { status: 'idle' });
+        renderDanmakuSlicesUi();
       }
     } catch (err) {
       const errMsg = (err && err.message) || String(err);
@@ -1394,6 +1495,8 @@
       }
     }
   }
+
+  let lastDmRenderedSliceIdx = -1;
 
   function scheduleDanmakuForCurrentTime() {
     if (!settings.danmakuEnabled || !currentSnapshot || !currentSnapshot.cid) return;
@@ -1416,6 +1519,11 @@
         idx = i;
         break;
       }
+    }
+
+    if (idx !== lastDmRenderedSliceIdx) {
+      lastDmRenderedSliceIdx = idx;
+      renderDanmakuSlicesUi();
     }
 
     // 1. Current playing slice: ALWAYS start immediately (never blocked by ASR)
@@ -1630,8 +1738,10 @@
 
     danmakuManager.resetForVideo(newCid);
     danmakuManager.mount(overlay.hostEl, settings);
+    lastDmRenderedSliceIdx = -1;
     overlay.renderCue(null);
     refreshOfficialBanner();
+    renderDanmakuSlicesUi();
     updateUiStatus(
       resumeOnNextVideoReady
         ? '检测到切换视频，正在等待新视频信息并自动刷新字幕...'
