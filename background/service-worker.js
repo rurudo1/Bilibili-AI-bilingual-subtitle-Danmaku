@@ -1,6 +1,11 @@
 import { mergeSettings } from '../shared/config-esm.js';
 import { transcribeWavSlice, testDashScopeAsrConnection } from './dashscope-asr.js';
-import { translateSliceCues, translateDanmakuSlice, testTranslateConnection } from './translator.js';
+import {
+  translateSliceCues,
+  translateDanmakuSlice,
+  testTranslateConnection,
+  testDanmakuConnection
+} from './translator.js';
 import { getMonthlyUsage, recordAsrUsage, resetMonthlyUsage } from './usage-tracker.js';
 
 const DNR_RULE_ID_BILIBILI_CDN = 1001;
@@ -274,6 +279,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'TEST_TRANSLATE_CONNECTION': {
           const settings = await getStoredSettings(message.settings);
           const info = await testTranslateConnection(settings);
+          sendResponse({ ok: true, info });
+          return;
+        }
+
+        case 'TEST_DANMAKU_CONNECTION': {
+          const settings = await getStoredSettings(message.settings);
+          const info = await testDanmakuConnection(settings);
           sendResponse({ ok: true, info });
           return;
         }

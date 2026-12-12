@@ -501,7 +501,10 @@ awsl|好可爱=Too cute, I died 😍
     danmakuUseStaticDict: true,
     danmakuStaticDictText: DEFAULT_DANMAKU_STATIC_PRESETS.ko,
     danmakuStaticDictByLang: {},
-    danmakuCustomModel: '', // Leave empty to reuse translateModel, or e.g. 'gemini-4-hydrogen'
+    danmakuProvider: 'follow', // 'follow' | 'dashscope_cn' | 'dashscope_intl' | 'custom'
+    danmakuCustomBaseUrl: '',
+    danmakuCustomApiKey: '',
+    danmakuCustomModel: '', // Leave empty to reuse translateModel, or e.g. 'gemini-3.5-flash-lite' / 'qwen-flash'
     danmakuSystemPrompt: DEFAULT_DANMAKU_SYSTEM_PROMPT,
     danmakuUserPrompt: DEFAULT_DANMAKU_USER_PROMPT,
 
@@ -561,6 +564,47 @@ awsl|好可爱=Too cute, I died 😍
         ? Number(settings.translateTemperature)
         : 0.3
     };
+  }
+
+  function getEffectiveDanmakuTranslateConfig(settings) {
+    const provider = (settings && settings.danmakuProvider) || 'follow';
+    const customModel = (settings && settings.danmakuCustomModel ? settings.danmakuCustomModel : '').trim();
+    const temp = Number.isFinite(Number(settings && settings.translateTemperature))
+      ? Number(settings.translateTemperature)
+      : 0.3;
+
+    if (provider === 'dashscope_cn') {
+      return {
+        provider,
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+        apiKey: (settings.dashscopeApiKey || '').trim(),
+        model: customModel || 'qwen-flash',
+        reasoningEffort: '',
+        temperature: temp
+      };
+    }
+    if (provider === 'dashscope_intl') {
+      return {
+        provider,
+        baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions',
+        apiKey: (settings.dashscopeApiKey || '').trim(),
+        model: customModel || 'qwen-flash',
+        reasoningEffort: '',
+        temperature: temp
+      };
+    }
+    if (provider === 'custom') {
+      return {
+        provider,
+        baseUrl: (settings.danmakuCustomBaseUrl || '').trim(),
+        apiKey: (settings.danmakuCustomApiKey || '').trim(),
+        model: customModel,
+        reasoningEffort: '',
+        temperature: temp
+      };
+    }
+    const base = getEffectiveTranslateConfig(settings, customModel);
+    return Object.assign({ provider: 'follow' }, base);
   }
 
   function mergeSettings(stored) {
@@ -643,7 +687,7 @@ awsl|好可爱=Too cute, I died 😍
   }
 
   function getDanmakuCacheSignature(settings, videoTitle) {
-    const tCfg = getEffectiveTranslateConfig(settings, settings.danmakuCustomModel);
+    const tCfg = getEffectiveDanmakuTranslateConfig(settings);
     const activeGlossary = (settings.glossary || [])
       .filter((g) => g && g.enabled && g.source && g.target)
       .filter((g) => !g.scope || (videoTitle || '').toLowerCase().includes(g.scope.toLowerCase()))
@@ -654,6 +698,8 @@ awsl|好可爱=Too cute, I died 😍
       [
         settings.targetLanguage,
         settings.customTargetLanguage,
+        tCfg.provider,
+        tCfg.baseUrl,
         tCfg.model,
         tCfg.reasoningEffort,
         settings.danmakuMaxPerSec,
@@ -684,6 +730,7 @@ awsl|好可爱=Too cute, I died 😍
     getDashScopeBaseUrl,
     getTargetLanguagePromptName,
     getEffectiveTranslateConfig,
+    getEffectiveDanmakuTranslateConfig,
     mergeSettings,
     computeSimpleHash,
     getTranslateCacheSignature,

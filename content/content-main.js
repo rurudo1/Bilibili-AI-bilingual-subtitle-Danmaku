@@ -28,8 +28,35 @@
   let lastRouteKey = '';
   let spaTimers = [];
   let spaSwitchedAtMs = 0;
+  let extensionInvalidated = false;
   let officialStatusWaiters = [];
   let playUrlWaiters = [];
+
+  function safeSendMessage(payload) {
+    if (extensionInvalidated) return Promise.resolve(null);
+    try {
+      const p = chrome.runtime.sendMessage(payload);
+      return Promise.resolve(p).catch((err) => {
+        const msg = (err && err.message) || String(err || '');
+        if (/Extension context invalidated/i.test(msg)) {
+          extensionInvalidated = true;
+          mergedCues = [];
+          overlay.renderCue(null);
+          updateUiStatus('扩展已更新重载，请按 F5 刷新当前 B 站页面即可恢复', true);
+        }
+        return null;
+      });
+    } catch (err) {
+      const msg = (err && err.message) || String(err || '');
+      if (/Extension context invalidated/i.test(msg)) {
+        extensionInvalidated = true;
+        mergedCues = [];
+        overlay.renderCue(null);
+        updateUiStatus('扩展已更新重载，请按 F5 刷新当前 B 站页面即可恢复', true);
+      }
+      return Promise.resolve(null);
+    }
+  }
 
   const diagLogs = [];
   function diag(tag, detail) {
@@ -187,6 +214,15 @@
       handleSpaNavigation(payload);
     } else if (type === 'DANMAKU_SEG_CAPTURED' && payload) {
       danmakuManager.ingestCapturedSegment(payload.cid, payload.segmentIndex, payload.base64);
+      // When Bilibili loads a new 6-minute seg.so (e.g. seg 2 at 6:00+), wake up any slices waiting for it!
+      if (settings.danmakuEnabled && currentSnapshot && Number(payload.cid) === Number(currentSnapshot.cid)) {
+        for (const [sIdx, info] of danmakuManager.failedSlices.entries()) {
+          if (info && info.reason === 'seg_pending') {
+            danmakuManager.failedSlices.delete(sIdx);
+          }
+        }
+        scheduleDanmakuForCurrentTime();
+      }
     } else if (type === 'PLAYURL_UPDATED' && payload) {
       handleSnapshotUpdate(payload);
       resolvePlayUrlWaiters();
@@ -214,7 +250,7 @@
         // Hot-switch: if Qwen ASR already started before wbi/v2 arrived, cancel ASR immediately and switch to free official subtitles!
         if (isEnabled && !activeOfficialTrack && !forceQwenAsrForVideo && usableTrack) {
           diag('HOT_SWITCH_OFFICIAL', { track: usableTrack.lan_doc, url: usableTrack.subtitle_url });
-          chrome.runtime.sendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey }).catch(() => {});
+          safeSendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey });
           slicer = null;
           initPromise = null;
           initFailedMessage = '';
@@ -437,6 +473,11 @@
   }
 
   function onTimeUpdate() {
+    // Hard guard: never render even 1 frame of old video's cues if SPA URL already changed!
+    if (lastRouteKey && getRouteKeyFromLocation() !== lastRouteKey) {
+      handleSpaNavigation();
+      return;
+    }
     renderActiveCue();
     if (videoEl && settings.danmakuEnabled) {
       danmakuManager.onTimeUpdate(videoEl.currentTime);
@@ -1143,21 +1184,53 @@
       targetSlices = buildSlicePlan(dur, settings);
     }
     if (sliceIndex < 0 || sliceIndex >= targetSlices.length) return;
-    if (
-      danmakuManager.processedSlices.has(sliceIndex) ||
-      danmakuManager.inflightSlices.has(sliceIndex) ||
-      danmakuManager.failedSlices.has(sliceIndex)
-    ) {
+    if (danmakuManager.processedSlices.has(sliceIndex) || danmakuManager.inflightSlices.has(sliceIndex)) {
       return;
     }
+    const failInfo = danmakuManager.failedSlices.get(sliceIndex);
+    if (failInfo) {
+      if (failInfo.permanent || Date.now() < failInfo.retryAfterMs) {
+        return;
+      }
+    }
 
-    const tCfg = Config.getEffectiveTranslateConfig(settings, settings.danmakuCustomModel);
+    const tCfg = Config.getEffectiveDanmakuTranslateConfig(settings);
     if (!tCfg.apiKey) return;
 
     danmakuManager.inflightSlices.add(sliceIndex);
     const slice = targetSlices[sliceIndex];
     const dmSig = Config.getDanmakuCacheSignature(settings, currentSnapshot.title);
     const dmKey = Cache.makeDanmakuKey(currentVideoKey, dmSig, sliceIndex);
+
+    const recordSliceFailure = (errMsg, { segPending = false } = {}) => {
+      if (segPending) {
+        // Segment not yet fetched by Bilibili (e.g. 6min+ seg 2): retry gently in 5s or immediately on DANMAKU_SEG_CAPTURED
+        danmakuManager.failedSlices.set(sliceIndex, {
+          attempts: 0,
+          retryAfterMs: Date.now() + 5000,
+          permanent: false,
+          reason: 'seg_pending'
+        });
+        return;
+      }
+      const prev = danmakuManager.failedSlices.get(sliceIndex);
+      const attempts = ((prev && prev.attempts) || 0) + 1;
+      const isFatal = /预算上限|尚未配置|\(401\)|\(403\)|\(404\)/.test(String(errMsg || ''));
+      const maxRetries = 2;
+      const backoffMs = attempts === 1 ? 10000 : 25000;
+      danmakuManager.failedSlices.set(sliceIndex, {
+        attempts,
+        retryAfterMs: Date.now() + backoffMs,
+        permanent: isFatal || attempts > maxRetries,
+        reason: String(errMsg || '')
+      });
+      diag('DANMAKU_SLICE_FAILED', {
+        sliceIndex,
+        attempts,
+        permanent: isFatal || attempts > maxRetries,
+        err: errMsg
+      });
+    };
 
     try {
       const rawDanmakus = await danmakuManager.getDanmakusInRange(
@@ -1166,6 +1239,12 @@
         requestDanmakuSegFromBridge
       );
       if (mySession !== sessionId) return;
+
+      // If seg.so segment for this time range hasn't been fetched yet, do NOT permanently mark empty!
+      if (rawDanmakus.length === 0 && !danmakuManager.hasAllSegmentsLoaded(slice.nomStart, slice.nomEnd)) {
+        recordSliceFailure('waiting_for_seg', { segPending: true });
+        return;
+      }
 
       const { selectedEvents, llmItems } = danmakuManager.selectCandidatesForSlice(
         rawDanmakus,
@@ -1184,62 +1263,135 @@
       if (cached && cached.dict) {
         danmakuManager.applyTranslations(cached.dict, selectedEvents);
         danmakuManager.processedSlices.add(sliceIndex);
+        danmakuManager.failedSlices.delete(sliceIndex);
         return;
       }
 
       if (llmItems.length === 0) {
         danmakuManager.applyTranslations({}, selectedEvents);
         danmakuManager.processedSlices.add(sliceIndex);
+        danmakuManager.failedSlices.delete(sliceIndex);
         return;
       }
 
-      // Attach ASR subtitles from this slice as context so the LLM gets every joke!
+      // Attach ASR or already-loaded official subtitles from this slice as context so the LLM gets every joke!
       let subCtx = Array.isArray(subtitleContextOverride) ? subtitleContextOverride : null;
       if (!subCtx) {
         const st = sliceStates.get(sliceIndex);
         if (st && st.status === 'ready' && Array.isArray(st.cues)) {
           subCtx = st.cues;
+        } else if (Array.isArray(officialSourceCues) && officialSourceCues.length > 0) {
+          subCtx = officialSourceCues.filter((c) => c.end >= slice.nomStart && c.start <= slice.nomEnd);
         }
       }
 
-      const resp = await chrome.runtime.sendMessage({
-        type: 'RUN_TRANSLATE_DANMAKU',
-        sessionKey: currentVideoKey,
-        sliceIndex,
-        items: llmItems,
-        subtitleContext: subCtx || [],
-        videoMeta: {
-          title: currentSnapshot.title || '',
-          desc: currentSnapshot.desc || '',
-          owner: currentSnapshot.owner || ''
+      // Progressive serial mini-batches:
+      // 1) Strictly 1 in-flight danmaku request at a time -> avoids DashScope QPS/concurrency throttling!
+      // 2) Applies translations to the screen as soon as each mini-batch finishes (no waiting for entire 150s slice!).
+      // 3) If user seeked into the middle of this slice, prioritize upcoming danmakus (>= currentTime - 3s) first!
+      const batchSize = Math.max(15, Math.min(80, Number(settings.danmakuBatchSize) || 50));
+      const batches = [];
+      for (let i = 0; i < llmItems.length; i += batchSize) {
+        batches.push(llmItems.slice(i, i + batchSize));
+      }
+
+      const curT = videoEl ? videoEl.currentTime : 0;
+      if (batches.length > 1 && curT >= slice.nomStart && curT < slice.nomEnd) {
+        const upcoming = [];
+        const earlier = [];
+        for (const b of batches) {
+          const batchMaxT = b.length ? b[b.length - 1].time : 0;
+          if (batchMaxT >= curT - 3) upcoming.push(b);
+          else earlier.push(b);
         }
-      });
+        batches.length = 0;
+        batches.push(...upcoming, ...earlier);
+      }
+
+      const startedAt = Date.now();
+      const accumulatedDict = {};
+      let okBatches = 0;
+      let lastErrMsg = '';
+      let wasAborted = false;
+
+      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+        if (mySession !== sessionId) return;
+        const batch = batches[bIdx];
+        const minT = Math.min(...batch.map((d) => Number(d.time) || 0)) - 10;
+        const maxT = Math.max(...batch.map((d) => Number(d.time) || 0)) + 10;
+        const localSubCtx = Array.isArray(subCtx)
+          ? subCtx.filter((c) => c.end >= minT && c.start <= maxT).slice(0, 25)
+          : [];
+
+        const resp = await chrome.runtime.sendMessage({
+          type: 'RUN_TRANSLATE_DANMAKU',
+          sessionKey: currentVideoKey,
+          sliceIndex,
+          items: batch,
+          subtitleContext: localSubCtx,
+          videoMeta: {
+            title: currentSnapshot.title || '',
+            desc: currentSnapshot.desc || '',
+            owner: currentSnapshot.owner || ''
+          }
+        });
+
+        if (mySession !== sessionId) return;
+        if (resp && resp.ok && resp.dict) {
+          okBatches++;
+          Object.assign(accumulatedDict, resp.dict);
+          // Progressive render: immediately show translated danmaku for this batch!
+          danmakuManager.applyTranslations(resp.dict, selectedEvents);
+          refreshOverlayBilling();
+        } else if (resp && resp.aborted) {
+          wasAborted = true;
+          break;
+        } else {
+          lastErrMsg = (resp && resp.error) || '弹幕翻译失败';
+          if (/预算上限|\(401\)|\(403\)|\(404\)/.test(lastErrMsg)) {
+            if (/预算上限/.test(lastErrMsg)) updateUiStatus(lastErrMsg, true);
+            break;
+          }
+        }
+      }
 
       if (mySession !== sessionId) return;
-      if (resp && resp.ok && resp.dict) {
-        danmakuManager.applyTranslations(resp.dict, selectedEvents);
+      if (okBatches > 0) {
         danmakuManager.processedSlices.add(sliceIndex);
+        danmakuManager.failedSlices.delete(sliceIndex);
         await Cache.putDanmakuSlice({
           key: dmKey,
           videoKey: currentVideoKey,
           sliceIndex,
-          dict: resp.dict
+          dict: accumulatedDict
         });
-        refreshOverlayBilling();
-      } else if (!resp || !resp.aborted) {
-        // CRITICAL: Mark slice as failed so 350ms timeupdate NEVER enters an infinite paid retry loop!
-        danmakuManager.failedSlices.add(sliceIndex);
-        const errMsg = (resp && resp.error) || '弹幕翻译失败';
-        diag('DANMAKU_SLICE_FAILED', { sliceIndex, err: errMsg });
-        if (/预算上限/.test(errMsg)) {
-          updateUiStatus(errMsg, true);
-        }
+        diag('DANMAKU_SLICE_DONE', {
+          sliceIndex,
+          items: llmItems.length,
+          batches: `${okBatches}/${batches.length}`,
+          elapsedMs: Date.now() - startedAt,
+          model: tCfg.model
+        });
+      } else if (!wasAborted) {
+        recordSliceFailure(lastErrMsg || '弹幕翻译失败');
       }
     } catch (err) {
-      danmakuManager.failedSlices.add(sliceIndex);
+      const errMsg = (err && err.message) || String(err);
+      recordSliceFailure(errMsg);
       console.warn(`[BiliQwen] 弹幕切片 ${sliceIndex} 翻译失败:`, err);
     } finally {
       danmakuManager.inflightSlices.delete(sliceIndex);
+      // Immediately trigger next-slice danmaku prefetch as soon as current slice finishes!
+      if (
+        mySession === sessionId &&
+        settings.danmakuEnabled &&
+        !document.hidden &&
+        danmakuManager.processedSlices.has(sliceIndex)
+      ) {
+        setTimeout(() => {
+          if (mySession === sessionId) scheduleDanmakuForCurrentTime();
+        }, 50);
+      }
     }
   }
 
@@ -1257,6 +1409,7 @@
     if (!targetSlices.length) return;
 
     const t = videoEl ? videoEl.currentTime : 0;
+    const playbackRate = Math.max(1, Math.min(3, Number(videoEl && videoEl.playbackRate) || 1));
     let idx = 0;
     for (let i = 0; i < targetSlices.length; i++) {
       if (t < targetSlices[i].nomEnd || targetSlices[i].isLast) {
@@ -1265,19 +1418,20 @@
       }
     }
 
-    // If AI subtitles are actively generating this slice, wait until ASR finishes so danmaku gets subtitle context
-    const subSt = sliceStates.get(idx);
-    const waitingForSubAsr = isEnabled && subSt && (subSt.status === 'slicing' || subSt.status === 'asr');
-    if (!waitingForSubAsr) {
-      ensureDanmakuSliceReady(idx);
-    }
+    // 1. Current playing slice: ALWAYS start immediately (never blocked by ASR)
+    ensureDanmakuSliceReady(idx);
 
-    const leadSec = Math.max(10, Math.min(120, Number(settings.prefetchLeadSeconds) || 50));
+    // 2. Danmaku-only eager next-slice prefetch:
+    // As soon as we enter slice `idx` and slice `idx` is ready (no waiting for mid-slice!),
+    // immediately start loading slice `idx + 1` serially so it has the ENTIRE slice duration as runway!
+    // (Also fire if within 25s real time of slice end even if `idx` is somehow still busy.)
     const curSlice = targetSlices[idx];
-    if (curSlice && curSlice.nomEnd - t <= leadSec && idx + 1 < targetSlices.length) {
-      const nextSubSt = sliceStates.get(idx + 1);
-      const nextWaitingAsr = isEnabled && nextSubSt && (nextSubSt.status === 'slicing' || nextSubSt.status === 'asr');
-      if (!nextWaitingAsr) {
+    if (curSlice && idx + 1 < targetSlices.length) {
+      const curDone = danmakuManager.processedSlices.has(idx);
+      const remaining = curSlice.nomEnd - t;
+      const nearBoundary = remaining <= 25 * playbackRate;
+      const noOtherInflight = danmakuManager.inflightSlices.size === 0;
+      if ((curDone && noOtherInflight) || nearBoundary) {
         ensureDanmakuSliceReady(idx + 1);
       }
     }
@@ -1338,9 +1492,9 @@
       initFailedMessage = '';
       inFlightSlices.clear();
       resumeOnNextVideoReady = false;
-      chrome.runtime.sendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey }).catch(() => {});
       overlay.renderCue(null);
       updateUiStatus('已暂停 AI 字幕调度');
+      safeSendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey });
       return;
     }
 
@@ -1425,12 +1579,24 @@
     return '';
   }
 
+  function extractLiveAidFromLocation() {
+    const m = window.location.pathname.match(/\/video\/av(\d+)/i);
+    if (m) return Number(m[1]) || 0;
+    const qs = new URLSearchParams(window.location.search);
+    const oid = Number(qs.get('oid')) || Number(qs.get('aid')) || 0;
+    return oid > 0 ? oid : 0;
+  }
+
   function getRouteKeyFromLocation() {
-    const p = new URLSearchParams(window.location.search).get('p') || '1';
+    const qs = new URLSearchParams(window.location.search);
+    const p = qs.get('p') || '1';
+    const qCid = Number(qs.get('cid')) || 0;
     const bv = extractLiveBvidFromLocation();
-    if (bv) return `${bv.toLowerCase()}::p=${p}`;
+    if (bv) return `${bv.toLowerCase()}::p=${p}${qCid ? `::c=${qCid}` : ''}`;
+    const aid = extractLiveAidFromLocation();
+    if (aid) return `av${aid}::p=${p}${qCid ? `::c=${qCid}` : ''}`;
     const m = window.location.pathname.match(/\/(bangumi\/play\/(?:ep|ss)\d+)/i);
-    return `${m ? m[1].toLowerCase() : window.location.pathname.toLowerCase()}::p=${p}`;
+    return `${m ? m[1].toLowerCase() : window.location.pathname.toLowerCase()}::p=${p}${qCid ? `::c=${qCid}` : ''}`;
   }
 
   function clearSpaTimers() {
@@ -1441,10 +1607,9 @@
 
   function resetVideoRuntimeState({ keepResumeFlag = false, newVideoKey = '', newCid = 0 } = {}) {
     clearSpaTimers();
-    if (currentVideoKey) {
-      chrome.runtime.sendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey }).catch(() => {});
-    }
+    const prevVideoKey = currentVideoKey;
     const wasActive = isEnabled || resumeOnNextVideoReady;
+    // ALWAYS clear runtime state & screen cues synchronously FIRST (never let an external error block cleanup!)
     sessionId++;
     currentVideoKey = newVideoKey;
     slicer = null;
@@ -1472,12 +1637,23 @@
         ? '检测到切换视频，正在等待新视频信息并自动刷新字幕...'
         : '待机中：点击下方按钮按需切片识别并翻译'
     );
+
+    if (prevVideoKey) {
+      safeSendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: prevVideoKey });
+    }
   }
 
-  async function fetchAuthoritativeViewMeta(bvid) {
-    if (!bvid || !/^BV[a-zA-Z0-9]+$/i.test(bvid)) return null;
+  async function fetchAuthoritativeViewMeta(bvid, aid) {
+    let query = '';
+    if (bvid && /^BV[a-zA-Z0-9]+$/i.test(bvid)) {
+      query = `bvid=${encodeURIComponent(bvid)}`;
+    } else if (aid && Number(aid) > 0) {
+      query = `aid=${encodeURIComponent(String(Number(aid)))}`;
+    } else {
+      return null;
+    }
     try {
-      const r = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
+      const r = await fetch(`https://api.bilibili.com/x/web-interface/view?${query}`, {
         credentials: 'include'
       });
       if (!r.ok) return null;
@@ -1485,8 +1661,8 @@
       const d = j && j.data;
       if (!d || !d.cid) return null;
       const meta = {
-        bvid: d.bvid || bvid,
-        aid: Number(d.aid) || 0,
+        bvid: d.bvid || bvid || '',
+        aid: Number(d.aid) || Number(aid) || 0,
         cid: Number(d.cid) || 0,
         pages: Array.isArray(d.pages) ? d.pages : [],
         title: d.title || '',
@@ -1511,12 +1687,14 @@
     // Immediately clear old video's subtitles & danmaku!
     currentSnapshot = null;
     resetVideoRuntimeState({ keepResumeFlag: true, newVideoKey: '', newCid: 0 });
+    if (extensionInvalidated) return;
 
     const myRoute = nextRoute;
     const liveBvid = extractLiveBvidFromLocation();
-    if (liveBvid) {
-      // Immediately fetch ground-truth cid, aid & title for the new BV!
-      await fetchAuthoritativeViewMeta(liveBvid);
+    const liveAid = extractLiveAidFromLocation();
+    if (liveBvid || liveAid) {
+      // Immediately fetch ground-truth cid, aid & title for the new video!
+      await fetchAuthoritativeViewMeta(liveBvid, liveAid);
       if (getRouteKeyFromLocation() !== myRoute) return;
       const snap0 = await requestPageInfo();
       if (getRouteKeyFromLocation() === myRoute && snap0 && snap0.cid) {
@@ -1524,14 +1702,20 @@
       }
     }
 
-    // Gentle follow-up check in case playurl / wbi/v2 arrived right after view meta
-    for (const delay of [500, 1400]) {
+    // Gentle follow-up checks in case playurl / wbi/v2 arrived right after view meta
+    for (const delay of [500, 1400, 2600]) {
       const tId = setTimeout(async () => {
-        if (getRouteKeyFromLocation() !== myRoute) return;
+        if (extensionInvalidated || getRouteKeyFromLocation() !== myRoute) return;
         if (isEnabled && (slices.length > 0 || initPromise)) return;
         const snap = await requestPageInfo();
         if (getRouteKeyFromLocation() === myRoute && snap && snap.cid) {
           handleSnapshotUpdate(snap);
+          // Fallback: if we have authoritative cid for the new video and are still waiting to resume,
+          // kick off toggleEnabled(true) cleanly (ensureSlicerInitialized will wait for wbi/v2 & playurl!)
+          if (delay >= 1400 && resumeOnNextVideoReady && !isEnabled) {
+            resumeOnNextVideoReady = false;
+            toggleEnabled(true);
+          }
         }
       }, delay);
       spaTimers.push(tId);
@@ -1539,11 +1723,15 @@
   }
 
   function handleSnapshotUpdate(snap) {
-    if (!snap) return;
+    if (!snap || extensionInvalidated) return;
 
     // 1. Reject stale snapshots belonging to a previous/different video URL!
     const liveBvid = extractLiveBvidFromLocation();
+    const liveAid = extractLiveAidFromLocation();
     if (liveBvid && snap.bvid && snap.bvid.toLowerCase() !== liveBvid.toLowerCase()) {
+      return;
+    }
+    if (!liveBvid && liveAid && snap.aid && Number(snap.aid) !== liveAid) {
       return;
     }
     // 2. Wait until authoritative cid is resolved (prevents bogus BV:1 -> BV:cid double reset oscillation!)
@@ -1690,20 +1878,30 @@
     // Watch for Bilibili SPA navigation & lazy player mount
     lastRouteKey = getRouteKeyFromLocation();
     setInterval(async () => {
-      overlay.mount(settings);
-      danmakuManager.mount(overlay.hostEl, settings);
-      bindVideoElement();
+      if (extensionInvalidated) return;
+      try {
+        overlay.mount(settings);
+        danmakuManager.mount(overlay.hostEl, settings);
+        bindVideoElement();
 
-      const curRoute = getRouteKeyFromLocation();
-      if (curRoute !== lastRouteKey) {
-        handleSpaNavigation();
-      } else if (!currentSnapshot || !currentSnapshot.cid || (!currentSnapshot.audioStreams.length && !currentSnapshot.durlFallback)) {
-        const snap = await requestPageInfo();
-        if (snap && (snap.cid || snap.audioStreams.length || snap.durlFallback)) {
-          handleSnapshotUpdate(snap);
+        const curRoute = getRouteKeyFromLocation();
+        if (curRoute !== lastRouteKey) {
+          handleSpaNavigation();
+        } else if (
+          !currentSnapshot ||
+          !currentSnapshot.cid ||
+          (!currentSnapshot.audioStreams.length && !currentSnapshot.durlFallback) ||
+          (resumeOnNextVideoReady && !isEnabled)
+        ) {
+          const snap = await requestPageInfo();
+          if (snap && (snap.cid || snap.audioStreams.length || snap.durlFallback)) {
+            handleSnapshotUpdate(snap);
+          }
         }
+      } catch {
+        // Never allow an unhandled exception to break the SPA watcher loop
       }
-    }, 1000);
+    }, 500);
   }
 
   bootstrap();

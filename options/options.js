@@ -10,6 +10,7 @@ import {
   getDefaultDanmakuStaticText,
   getDanmakuStaticDictForLang,
   mergeDanmakuStaticDictText,
+  getEffectiveDanmakuTranslateConfig,
   mergeSettings
 } from '../shared/config-esm.js';
 
@@ -81,16 +82,41 @@ function populateStaticOptions() {
   }
 }
 
+function updateDanmakuEffectiveHint() {
+  const hint = $('danmakuEffectiveHint');
+  if (!hint) return;
+  const cfg = getEffectiveDanmakuTranslateConfig({
+    dashscopeApiKey: $('dashscopeApiKey').value.trim(),
+    translatePreset: $('translatePreset').value,
+    translateReuseDashscopeKey: $('translateReuseDashscopeKey').checked,
+    translateApiKey: $('translateApiKey').value.trim(),
+    translateBaseUrl: $('translateBaseUrl').value.trim(),
+    translateModel: $('translateModel').value.trim(),
+    translateReasoningEffort: $('translateReasoningEffort').value,
+    danmakuProvider: $('danmakuProvider').value || 'follow',
+    danmakuCustomBaseUrl: $('danmakuCustomBaseUrl').value.trim(),
+    danmakuCustomApiKey: $('danmakuCustomApiKey').value.trim(),
+    danmakuCustomModel: $('danmakuCustomModel').value.trim()
+  });
+  const host = cfg.baseUrl ? cfg.baseUrl.replace(/^https?:\/\//i, '').split('/')[0] : '未配置地址';
+  const model = cfg.model || '未填模型';
+  hint.textContent = `当前实际生效：${model} @ ${host}`;
+}
+
 function syncConditionalVisibility() {
   $('dashscopeCustomUrlWrap').classList.toggle('hidden', $('dashscopeRegion').value !== 'custom');
   $('translateKeyWrap').classList.toggle('hidden', $('translateReuseDashscopeKey').checked);
   $('customLangWrap').classList.toggle('hidden', $('targetLanguage').value !== 'custom');
+  const dmProv = $('danmakuProvider') ? $('danmakuProvider').value : 'follow';
+  if ($('danmakuCustomUrlWrap')) $('danmakuCustomUrlWrap').classList.toggle('hidden', dmProv !== 'custom');
+  if ($('danmakuCustomKeyWrap')) $('danmakuCustomKeyWrap').classList.toggle('hidden', dmProv !== 'custom');
   const warnEl = $('geminiThinkingWarn');
   if (warnEl) {
     const model = ($('translateModel').value || '').toLowerCase();
     const effort = $('translateReasoningEffort').value || '';
     warnEl.classList.toggle('hidden', !(model.includes('gemini-4') && !effort));
   }
+  updateDanmakuEffectiveHint();
 }
 
 function fillFormFromSettings() {
@@ -116,7 +142,10 @@ function fillFormFromSettings() {
   $('danmakuDisplayMode').value = settings.danmakuDisplayMode || 'both';
   $('danmakuMaxPerSec').value = settings.danmakuMaxPerSec ?? 1.5;
   $('danmakuMinWeight').value = settings.danmakuMinWeight ?? 1;
-  $('danmakuBatchSize').value = settings.danmakuBatchSize ?? 45;
+  $('danmakuBatchSize').value = settings.danmakuBatchSize ?? 80;
+  $('danmakuProvider').value = settings.danmakuProvider || 'follow';
+  $('danmakuCustomBaseUrl').value = settings.danmakuCustomBaseUrl || '';
+  $('danmakuCustomApiKey').value = settings.danmakuCustomApiKey || '';
   $('danmakuCustomModel').value = settings.danmakuCustomModel || '';
   editingDmDictLang = settings.targetLanguage || 'ko';
   if ($('danmakuDictLangSelect')) {
@@ -211,7 +240,10 @@ function collectSettingsFromForm() {
     danmakuDisplayMode: $('danmakuDisplayMode').value,
     danmakuMaxPerSec: Number($('danmakuMaxPerSec').value) || 1.5,
     danmakuMinWeight: Number($('danmakuMinWeight').value) || 1,
-    danmakuBatchSize: Number($('danmakuBatchSize').value) || 45,
+    danmakuBatchSize: Number($('danmakuBatchSize').value) || 80,
+    danmakuProvider: $('danmakuProvider').value || 'follow',
+    danmakuCustomBaseUrl: $('danmakuCustomBaseUrl').value.trim(),
+    danmakuCustomApiKey: $('danmakuCustomApiKey').value.trim(),
     danmakuCustomModel: $('danmakuCustomModel').value.trim(),
     danmakuStaticDictText: activeDictText,
     danmakuStaticDictByLang: dictMap,
@@ -528,7 +560,18 @@ function bindEvents() {
   $('translateReuseDashscopeKey').addEventListener('change', syncConditionalVisibility);
   $('targetLanguage').addEventListener('change', syncConditionalVisibility);
   $('translateModel').addEventListener('input', syncConditionalVisibility);
+  $('translateBaseUrl').addEventListener('input', updateDanmakuEffectiveHint);
   $('translateReasoningEffort').addEventListener('change', syncConditionalVisibility);
+  $('danmakuProvider').addEventListener('change', () => {
+    const prov = $('danmakuProvider').value;
+    const curModel = $('danmakuCustomModel').value.trim().toLowerCase();
+    if ((prov === 'dashscope_cn' || prov === 'dashscope_intl') && (!curModel || curModel.startsWith('gemini'))) {
+      $('danmakuCustomModel').value = 'qwen-flash';
+    }
+    syncConditionalVisibility();
+  });
+  $('danmakuCustomModel').addEventListener('input', updateDanmakuEffectiveHint);
+  $('danmakuCustomBaseUrl').addEventListener('input', updateDanmakuEffectiveHint);
 
   // Preset switch auto-fills baseUrl, model, reuseKey & reasoningEffort
   $('translatePreset').addEventListener('change', () => {
@@ -798,36 +841,76 @@ function bindEvents() {
     const resEl = $('asrTestResult');
     resEl.className = 'test-msg';
     resEl.textContent = '正在测试百炼上传凭证与模型权限...';
-    const current = collectSettingsFromForm();
-    const resp = await chrome.runtime.sendMessage({
-      type: 'TEST_ASR_CONNECTION',
-      settings: current
-    });
-    if (resp && resp.ok) {
-      resEl.className = 'test-msg ok';
-      resEl.textContent = `✓ 连接成功 (${resp.info.latencyMs}ms) · 模型: ${resp.info.model}`;
-    } else {
+    try {
+      const current = collectSettingsFromForm();
+      const resp = await chrome.runtime.sendMessage({
+        type: 'TEST_ASR_CONNECTION',
+        settings: current
+      });
+      if (resp && resp.ok) {
+        resEl.className = 'test-msg ok';
+        resEl.textContent = `✓ 连接成功 (${resp.info.latencyMs}ms) · 模型: ${resp.info.model}`;
+      } else {
+        resEl.className = 'test-msg err';
+        resEl.textContent = `✕ ${(resp && resp.error) || '连接失败'}`;
+      }
+    } catch (err) {
       resEl.className = 'test-msg err';
-      resEl.textContent = `✕ ${(resp && resp.error) || '连接失败'}`;
+      resEl.textContent = `✕ 扩展通信失败（如刚刷新扩展请先刷新本设置页）：${(err && err.message) || err}`;
     }
   });
+
+  // Test Danmaku Translate connection
+  if ($('btnTestDanmaku')) {
+    $('btnTestDanmaku').addEventListener('click', async () => {
+      const resEl = $('danmakuTestResult');
+      resEl.className = 'test-msg';
+      resEl.textContent = '正在用当前弹幕模型发送测试弹幕...';
+      try {
+        const current = collectSettingsFromForm();
+        const resp = await chrome.runtime.sendMessage({
+          type: 'TEST_DANMAKU_CONNECTION',
+          settings: current
+        });
+        if (resp && resp.ok && resp.info) {
+          resEl.className = 'test-msg ok';
+          const usedModel =
+            resp.info.responseModel && resp.info.responseModel !== resp.info.model
+              ? `${resp.info.model} → ${resp.info.responseModel}`
+              : resp.info.model;
+          resEl.textContent = `✓ 成功 (${resp.info.latencyMs}ms) · 实际模型: ${usedModel} (思考: ${resp.info.reasoningEffort}) · 示例译文: ${resp.info.sampleResult}`;
+        } else {
+          resEl.className = 'test-msg err';
+          resEl.textContent = `✕ ${(resp && resp.error) || '连接失败'}`;
+        }
+      } catch (err) {
+        resEl.className = 'test-msg err';
+        resEl.textContent = `✕ 扩展通信失败（如刚刷新扩展请先刷新本设置页）：${(err && err.message) || err}`;
+      }
+    });
+  }
 
   // Test Translate connection
   $('btnTestTranslate').addEventListener('click', async () => {
     const resEl = $('translateTestResult');
     resEl.className = 'test-msg';
     resEl.textContent = '正在发送测试字幕进行翻译...';
-    const current = collectSettingsFromForm();
-    const resp = await chrome.runtime.sendMessage({
-      type: 'TEST_TRANSLATE_CONNECTION',
-      settings: current
-    });
-    if (resp && resp.ok) {
-      resEl.className = 'test-msg ok';
-      resEl.textContent = `✓ 成功 (${resp.info.latencyMs}ms) · 示例译文: ${resp.info.sampleResult}`;
-    } else {
+    try {
+      const current = collectSettingsFromForm();
+      const resp = await chrome.runtime.sendMessage({
+        type: 'TEST_TRANSLATE_CONNECTION',
+        settings: current
+      });
+      if (resp && resp.ok) {
+        resEl.className = 'test-msg ok';
+        resEl.textContent = `✓ 成功 (${resp.info.latencyMs}ms) · 示例译文: ${resp.info.sampleResult}`;
+      } else {
+        resEl.className = 'test-msg err';
+        resEl.textContent = `✕ ${(resp && resp.error) || '连接失败'}`;
+      }
+    } catch (err) {
       resEl.className = 'test-msg err';
-      resEl.textContent = `✕ ${(resp && resp.error) || '连接失败'}`;
+      resEl.textContent = `✕ 扩展通信失败（如刚刷新扩展请先刷新本设置页）：${(err && err.message) || err}`;
     }
   });
 }

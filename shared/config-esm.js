@@ -18,6 +18,7 @@ export const {
   getDashScopeBaseUrl,
   getTargetLanguagePromptName,
   getEffectiveTranslateConfig,
+  getEffectiveDanmakuTranslateConfig,
   mergeSettings,
   computeSimpleHash,
   getTranslateCacheSignature,

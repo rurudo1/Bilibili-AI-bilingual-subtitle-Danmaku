@@ -4,6 +4,7 @@ import {
   DEFAULT_DANMAKU_SYSTEM_PROMPT,
   DEFAULT_DANMAKU_USER_PROMPT,
   getEffectiveTranslateConfig,
+  getEffectiveDanmakuTranslateConfig,
   getTargetLanguagePromptName
 } from '../shared/config-esm.js';
 import { recordLlmUsage, getMonthlyUsage } from './usage-tracker.js';
@@ -151,6 +152,56 @@ function resolveEffectiveReasoningEffort(modelName, configuredEffort, usageKind)
   return effort;
 }
 
+function shouldDisableDashScopeThinking(baseUrl, modelName, usageKind) {
+  if (usageKind !== 'danmaku') return false;
+  const url = String(baseUrl || '').toLowerCase();
+  const model = String(modelName || '').toLowerCase();
+  return url.includes('dashscope') && model.includes('qwen') && !model.includes('qwen-mt');
+}
+
+function createTimedSignal(parentSignal, timeoutMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  };
+}
+
+function sleepWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(new DOMException('任务已取消', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(new DOMException('任务已取消', 'AbortError'));
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function callChatCompletions(
   messages,
   settings,
@@ -158,20 +209,26 @@ async function callChatCompletions(
   {
     useJsonMode = true,
     useReasoningEffort = true,
+    useDisableThinking = true,
     modelOverride = '',
     usageKind = 'subtitle',
-    skipBudgetCheck = false
+    skipBudgetCheck = false,
+    returnMeta = false,
+    rateLimitRetries = 0
   } = {}
 ) {
-  const cfg = getEffectiveTranslateConfig(settings, modelOverride);
+  const cfg =
+    usageKind === 'danmaku'
+      ? getEffectiveDanmakuTranslateConfig(settings)
+      : getEffectiveTranslateConfig(settings, modelOverride);
   if (!cfg.baseUrl) {
-    throw new Error('尚未配置翻译 API 地址（Base URL）。');
+    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译 API 地址（Base URL）。' : '尚未配置翻译 API 地址（Base URL）。');
   }
   if (!cfg.apiKey) {
-    throw new Error('尚未配置翻译 API Key（或百炼 API Key）。');
+    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译 API Key（或百炼 API Key）。' : '尚未配置翻译 API Key（或百炼 API Key）。');
   }
   if (!cfg.model) {
-    throw new Error('尚未配置翻译模型名称。');
+    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译模型名称。' : '尚未配置翻译模型名称。');
   }
 
   // Monthly budget circuit-breaker: prevent accidental overspending!
@@ -186,6 +243,7 @@ async function callChatCompletions(
   }
 
   const effectiveEffort = resolveEffectiveReasoningEffort(cfg.model, cfg.reasoningEffort, usageKind);
+  const disableDashThinking = useDisableThinking && shouldDisableDashScopeThinking(cfg.baseUrl, cfg.model, usageKind);
   const body = {
     model: cfg.model,
     messages,
@@ -197,18 +255,34 @@ async function callChatCompletions(
   if (useReasoningEffort && effectiveEffort) {
     body.reasoning_effort = effectiveEffort;
   }
+  if (disableDashThinking) {
+    body.enable_thinking = false;
+  }
 
-  const res = await fetch(cfg.baseUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${cfg.apiKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body),
-    signal
-  });
-
-  const text = await res.text();
+  // Per-request timeout guard (45s for danmaku, 90s for subtitles) so a hung API call never stalls a slice forever
+  const timeoutMs = usageKind === 'danmaku' ? 45000 : 90000;
+  const timed = createTimedSignal(signal, timeoutMs);
+  let res;
+  let text;
+  try {
+    res = await fetch(cfg.baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.apiKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(body),
+      signal: timed.signal
+    });
+    text = await res.text();
+  } catch (err) {
+    if (timed.didTimeout()) {
+      throw new Error(`翻译请求超时 (${Math.round(timeoutMs / 1000)}s)`);
+    }
+    throw err;
+  } finally {
+    timed.cleanup();
+  }
   let json = null;
   try {
     json = JSON.parse(text);
@@ -218,14 +292,43 @@ async function callChatCompletions(
 
   if (!res.ok) {
     const errDetail = (json && json.error && json.error.message) || (json && json.message) || text;
+    // Handle transient 429 rate-limit / QPS burst gently with backoff instead of failing immediately
+    if (res.status === 429 && rateLimitRetries < 2) {
+      const waitMs = (rateLimitRetries + 1) * 2500 + Math.floor(Math.random() * 800);
+      await sleepWithSignal(waitMs, signal);
+      return callChatCompletions(messages, settings, signal, {
+        useJsonMode,
+        useReasoningEffort,
+        useDisableThinking,
+        modelOverride,
+        usageKind,
+        skipBudgetCheck,
+        returnMeta,
+        rateLimitRetries: rateLimitRetries + 1
+      });
+    }
+    // Some older Qwen models on DashScope reject enable_thinking
+    if (disableDashThinking && res.status === 400 && /enable_thinking/i.test(errDetail)) {
+      return callChatCompletions(messages, settings, signal, {
+        useJsonMode,
+        useReasoningEffort,
+        useDisableThinking: false,
+        modelOverride,
+        usageKind,
+        skipBudgetCheck,
+        returnMeta
+      });
+    }
     // Some providers reject reasoning_effort on non-reasoning models
     if (useReasoningEffort && effectiveEffort && res.status === 400 && /reasoning_effort/i.test(errDetail)) {
       return callChatCompletions(messages, settings, signal, {
         useJsonMode,
         useReasoningEffort: false,
+        useDisableThinking,
         modelOverride,
         usageKind,
-        skipBudgetCheck
+        skipBudgetCheck,
+        returnMeta
       });
     }
     // Some OpenAI-compatible providers or models reject response_format: json_object
@@ -233,9 +336,11 @@ async function callChatCompletions(
       return callChatCompletions(messages, settings, signal, {
         useJsonMode: false,
         useReasoningEffort,
+        useDisableThinking,
         modelOverride,
         usageKind,
-        skipBudgetCheck
+        skipBudgetCheck,
+        returnMeta
       });
     }
     throw new Error(`翻译接口报错 (${res.status}): ${String(errDetail).slice(0, 300)}`);
@@ -268,6 +373,19 @@ async function callChatCompletions(
 
   if (typeof content !== 'string' || !content.trim()) {
     throw new Error(`翻译接口返回空内容: ${text.slice(0, 260)}`);
+  }
+  if (returnMeta) {
+    return {
+      content,
+      model: cfg.model,
+      responseModel: (json && json.model) || '',
+      reasoningEffort: disableDashThinking
+        ? '已关闭(enable_thinking=false)'
+        : useReasoningEffort
+          ? effectiveEffort
+          : '',
+      usage: usagePayload
+    };
   }
   return content;
 }
@@ -544,5 +662,48 @@ export async function testTranslateConnection(settings) {
     ok: true,
     latencyMs: Date.now() - start,
     sampleResult: translated[0] ? translated[0].trans : ''
+  };
+}
+
+export async function testDanmakuConnection(settings) {
+  const start = Date.now();
+  const testSettings = Object.assign({}, settings, { enforceBudgetLimit: false });
+  const sampleItems = [{ text: '笑死，主播这波操作直接红温了', time: 12 }];
+  const targetLang = getTargetLanguagePromptName(testSettings);
+  const vars = {
+    source_lang: testSettings.asrLanguage || 'auto',
+    target_lang: targetLang,
+    video_title: '测试视频',
+    glossary: '(None)',
+    subtitle_context: '[10s] 完了完了这把又寄了',
+    danmaku_json: JSON.stringify([{ id: 0, t: 12, text: sampleItems[0].text }])
+  };
+  const sysPrompt = renderTemplate(testSettings.danmakuSystemPrompt || DEFAULT_DANMAKU_SYSTEM_PROMPT, vars);
+  const usrPrompt = renderTemplate(testSettings.danmakuUserPrompt || DEFAULT_DANMAKU_USER_PROMPT, vars);
+
+  const meta = await callChatCompletions(
+    [
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: usrPrompt }
+    ],
+    testSettings,
+    undefined,
+    {
+      useJsonMode: true,
+      usageKind: 'danmaku',
+      skipBudgetCheck: true,
+      returnMeta: true
+    }
+  );
+
+  const transMap = extractTranslationMap(meta.content, 1);
+  return {
+    ok: true,
+    latencyMs: Date.now() - start,
+    model: meta.model,
+    responseModel: meta.responseModel,
+    reasoningEffort: meta.reasoningEffort || '默认/不传',
+    sampleInput: sampleItems[0].text,
+    sampleResult: transMap.get(0) || ''
   };
 }

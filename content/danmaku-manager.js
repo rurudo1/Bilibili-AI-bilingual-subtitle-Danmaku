@@ -244,7 +244,7 @@
       this.translatedEvents = []; // sorted [{ time, text, trans, color }]
       this.processedSlices = new Set(); // sliceIndex
       this.inflightSlices = new Set();
-      this.failedSlices = new Set(); // Prevent 350ms infinite retry loops on failed slices!
+      this.failedSlices = new Map(); // sliceIndex -> { attempts, retryAfterMs, permanent }
 
       this.observer = null;
       this.observedContainer = null;
@@ -324,10 +324,19 @@
       return promise;
     }
 
+    hasAllSegmentsLoaded(startSec, endSec) {
+      const firstSeg = Math.max(1, Math.floor(startSec / 360) + 1);
+      const lastSeg = Math.max(firstSeg, Math.floor(Math.max(startSec, endSec - 0.01) / 360) + 1);
+      for (let s = firstSeg; s <= lastSeg; s++) {
+        if (!this.segments.has(s)) return false;
+      }
+      return true;
+    }
+
     async getDanmakusInRange(startSec, endSec, requestFromBridge) {
       // Bilibili seg.so splits every 360s (6 minutes), 1-based index
       const firstSeg = Math.max(1, Math.floor(startSec / 360) + 1);
-      const lastSeg = Math.max(firstSeg, Math.floor(endSec / 360) + 1);
+      const lastSeg = Math.max(firstSeg, Math.floor(Math.max(startSec, endSec - 0.01) / 360) + 1);
       const all = [];
       for (let s = firstSeg; s <= lastSeg; s++) {
         const list = await this.fetchSegmentIfNeeded(s, requestFromBridge);
@@ -565,11 +574,13 @@
       const existingSpan = node.querySelector('.bq-dm-inline-trans');
       let trans = this.getTranslation(origText);
       if (!trans && this.lastSettings && this.lastSettings.danmakuUseStaticDict !== false) {
-        trans = lookupStaticDanmaku(
-          origText,
-          this.lastSettings.targetLanguage || 'ko',
-          this.lastSettings.danmakuStaticDictText
-        );
+        const targetLang = this.lastSettings.targetLanguage || 'ko';
+        const dictText =
+          globalScope.BiliQwenConfig &&
+          typeof globalScope.BiliQwenConfig.getDanmakuStaticDictForLang === 'function'
+            ? globalScope.BiliQwenConfig.getDanmakuStaticDictForLang(this.lastSettings, targetLang)
+            : this.lastSettings.danmakuStaticDictText;
+        trans = lookupStaticDanmaku(origText, targetLang, dictText);
         if (trans) this.setTranslation(origText, trans);
       }
 

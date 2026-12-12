@@ -8,6 +8,7 @@
     playInfoByCid: new Map(), // cid -> playurl json
     playCidByBvid: new Map(), // explicit bvid (from playurl query param only) -> cid
     viewMetaByBvid: new Map(), // bvid -> { bvid, aid, cid, pages, title, desc, owner, duration }
+    viewMetaByAid: new Map(), // aid -> { bvid, aid, cid, pages, title, desc, owner, duration }
     officialSubtitleByCid: new Map(), // cid -> { cid, aid, bvid, hasSubs, tracks }
     subtitleUrlOwnerCid: new Map(), // subtitle pathname -> first seen owner cid (prevents cross-cid reuse!)
     capturedSubtitleBodies: new Map(), // urlWithoutQuery -> body[]
@@ -24,10 +25,24 @@
     }
   }
 
+  function extractAidFromUrl() {
+    const m = window.location.pathname.match(/\/video\/av(\d+)/i);
+    if (m) return Number(m[1]) || 0;
+    const oid = Number(getUrlParam('oid')) || Number(getUrlParam('aid')) || 0;
+    return oid > 0 ? oid : 0;
+  }
+
   function getNormalizedRoute() {
     const bvid = extractBvidFromUrl();
+    const aid = extractAidFromUrl();
     const p = Math.max(1, Number(getUrlParam('p')) || 1);
-    return `${(bvid || window.location.pathname).toLowerCase()}::p=${p}`;
+    const qCid = Number(getUrlParam('cid')) || 0;
+    const base = bvid
+      ? bvid.toLowerCase()
+      : aid
+        ? `av${aid}`
+        : window.location.pathname.toLowerCase();
+    return `${base}::p=${p}${qCid ? `::c=${qCid}` : ''}`;
   }
 
   function notifyUrlChanged() {
@@ -37,6 +52,7 @@
     postToContent('SPA_URL_CHANGED', {
       url: window.location.href,
       bvid: extractBvidFromUrl(),
+      aid: extractAidFromUrl(),
       p: Math.max(1, Number(getUrlParam('p')) || 1)
     });
   }
@@ -55,6 +71,10 @@
     return ret;
   };
   window.addEventListener('popstate', () => notifyUrlChanged());
+  window.addEventListener('hashchange', () => notifyUrlChanged());
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigatesuccess', () => notifyUrlChanged());
+  }
   state.lastNormalizedRoute = getNormalizedRoute();
 
   function uint8ToBase64(bytes) {
@@ -157,19 +177,26 @@
 
   function collectSnapshot() {
     const urlBvid = extractBvidFromUrl();
+    const urlAid = extractAidFromUrl();
     const pNum = Math.max(1, Number(getUrlParam('p')) || 1);
 
     const initState = window.__INITIAL_STATE__ || {};
     const initVideoData = initState.videoData || {};
     const initEpInfo = initState.epInfo || {};
     const initBvid = initVideoData.bvid || initState.bvid || initEpInfo.bvid || '';
+    const initAid = Number(initVideoData.aid || initState.aid || initEpInfo.aid || 0);
 
     // CRITICAL: In Bilibili SPA navigation, window.__INITIAL_STATE__ & window.__playinfo__
-    // stay stuck on the FIRST SSR-loaded video! Only trust them when bvid matches the live URL.
-    const initMatchesUrl = !urlBvid || (initBvid && initBvid.toLowerCase() === urlBvid.toLowerCase());
-    const spaView = urlBvid ? state.viewMetaByBvid.get(urlBvid.toLowerCase()) || null : null;
+    // stay stuck on the FIRST SSR-loaded video! Only trust them when bvid AND aid match the live URL.
+    const bvidMatchesInit = !urlBvid || (initBvid && initBvid.toLowerCase() === urlBvid.toLowerCase());
+    const aidMatchesInit = !urlAid || (initAid && initAid === urlAid);
+    const initMatchesUrl = bvidMatchesInit && aidMatchesInit;
+    const spaView =
+      (urlBvid ? state.viewMetaByBvid.get(urlBvid.toLowerCase()) : null) ||
+      (urlAid ? state.viewMetaByAid.get(urlAid) : null) ||
+      null;
 
-    const bvid = urlBvid || initBvid || '';
+    const bvid = (spaView && spaView.bvid) || urlBvid || (initMatchesUrl ? initBvid : '') || '';
     const videoData = spaView || (initMatchesUrl ? initVideoData : {});
     const epInfo = initMatchesUrl ? initEpInfo : {};
 
@@ -275,9 +302,9 @@
     if (urlStr.includes('/x/web-interface/wbi/view/detail') || urlStr.includes('/x/web-interface/view')) {
       try {
         const v = (json.data && (json.data.View || json.data)) || null;
-        if (v && v.bvid) {
-          state.viewMetaByBvid.set(String(v.bvid).toLowerCase(), {
-            bvid: v.bvid,
+        if (v && (v.bvid || v.aid)) {
+          const metaObj = {
+            bvid: v.bvid || '',
             aid: Number(v.aid) || 0,
             cid: Number(v.cid) || 0,
             pages: Array.isArray(v.pages) ? v.pages : [],
@@ -285,9 +312,16 @@
             desc: v.desc || '',
             owner: (v.owner && v.owner.name) || '',
             duration: Number(v.duration) || 0
-          });
+          };
+          if (metaObj.bvid) state.viewMetaByBvid.set(String(metaObj.bvid).toLowerCase(), metaObj);
+          if (metaObj.aid) state.viewMetaByAid.set(metaObj.aid, metaObj);
           const urlBvid = extractBvidFromUrl();
-          if (!urlBvid || urlBvid.toLowerCase() === String(v.bvid).toLowerCase()) {
+          const urlAid = extractAidFromUrl();
+          const matchesUrl =
+            (urlBvid && metaObj.bvid && urlBvid.toLowerCase() === String(metaObj.bvid).toLowerCase()) ||
+            (urlAid && metaObj.aid && urlAid === metaObj.aid) ||
+            (!urlBvid && !urlAid);
+          if (matchesUrl) {
             postToContent('PLAYURL_UPDATED', collectSnapshot());
           }
         }
@@ -522,8 +556,13 @@
         requestId: event.data.requestId,
         snapshot: collectSnapshot()
       });
-    } else if (event.data.type === 'REGISTER_VIEW_META' && event.data.meta && event.data.meta.bvid) {
-      state.viewMetaByBvid.set(String(event.data.meta.bvid).toLowerCase(), event.data.meta);
+    } else if (event.data.type === 'REGISTER_VIEW_META' && event.data.meta && (event.data.meta.bvid || event.data.meta.aid)) {
+      if (event.data.meta.bvid) {
+        state.viewMetaByBvid.set(String(event.data.meta.bvid).toLowerCase(), event.data.meta);
+      }
+      if (event.data.meta.aid) {
+        state.viewMetaByAid.set(Number(event.data.meta.aid), event.data.meta);
+      }
     } else if (event.data.type === 'REQUEST_DANMAKU_SEG') {
       const key = `${event.data.cid}:${event.data.segmentIndex}`;
       postToContent('DANMAKU_SEG_RESPONSE', {

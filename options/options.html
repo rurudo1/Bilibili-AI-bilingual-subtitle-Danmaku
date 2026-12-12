@@ -294,12 +294,42 @@
               <small>推荐 70~100 条/批，减少请求次数与思考开销</small>
             </label>
 
-            <label class="field span-2">
-              <span>弹幕独立模型覆盖（强烈建议填便宜模型！留空则复用字幕模型）</span>
-              <input type="text" id="danmakuCustomModel" list="translateModelList" placeholder="例如填 gemini-3.5-flash-lite（近乎 0 思考省 90%）或 gemini-4-hydrogen" />
-              <small>复用同一服务商 Base URL 与 API Key；填 gemini-3.5-flash-lite / gemini-3.6-flash 会自动切 minimal 思考</small>
+            <label class="field">
+              <span>弹幕翻译服务商</span>
+              <select id="danmakuProvider">
+                <option value="follow">跟随主翻译服务商（默认）</option>
+                <option value="dashscope_cn">阿里云百炼·北京（免填 Key，复用百炼 ASR Key）</option>
+                <option value="dashscope_intl">阿里云百炼·新加坡（复用百炼 ASR Key）</option>
+                <option value="custom">自定义独立弹幕 API</option>
+              </select>
+              <small>可让字幕用 Gemini Neon、弹幕单独走百炼 qwen-flash 超省钱！</small>
+            </label>
+
+            <label class="field">
+              <span>弹幕模型名称（支持下拉或手动输入任意模型）</span>
+              <input type="text" id="danmakuCustomModel" list="translateModelList" placeholder="留空复用主模型；如 gemini-3.5-flash-lite 或 qwen-flash" />
+              <small>填 gemini-3.5-flash-lite / 3.6-flash 自动切 minimal 思考</small>
+            </label>
+
+            <label class="field span-2 hidden" id="danmakuCustomUrlWrap">
+              <span>独立弹幕 Chat Completions 地址 (Base URL)</span>
+              <input type="text" id="danmakuCustomBaseUrl" placeholder="https://api.deepseek.com/v1/chat/completions" />
+            </label>
+
+            <label class="field hidden" id="danmakuCustomKeyWrap">
+              <span>独立弹幕 API Key</span>
+              <div class="input-with-btn">
+                <input type="password" id="danmakuCustomApiKey" placeholder="sk-xxxxxxxxxxxxxxxxxxxxxxxx" autocomplete="off" />
+                <button type="button" class="mini-btn" data-toggle-pwd="danmakuCustomApiKey">显示</button>
+              </div>
             </label>
           </div>
+
+          <div class="test-bar">
+            <button type="button" id="btnTestDanmaku" class="sec-btn">测试弹幕翻译连接</button>
+            <span id="danmakuEffectiveHint" class="test-msg"></span>
+          </div>
+          <div id="danmakuTestResult" class="test-msg" style="margin-top: 6px;"></div>
         </div>
 
         <div class="card">
