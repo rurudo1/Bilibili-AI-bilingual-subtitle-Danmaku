@@ -600,7 +600,19 @@
                 ? `${(st.elapsedMs / 1000).toFixed(1)}s`
                 : '0 Token';
             const modelStr = st.model ? ` · ${st.model}` : '';
-            latestReadyDesc = `弹幕片 ${s.index + 1} 已就绪（${st.itemCount || 0}条 · ${secStr}${modelStr}）`;
+            const countStr =
+              st.translatedCount !== undefined && st.itemCount
+                ? `${st.translatedCount}/${st.itemCount}条`
+                : `${st.itemCount || 0}条`;
+            latestReadyDesc = `弹幕片 ${s.index + 1} 已就绪（${countStr} · ${secStr}${modelStr}）`;
+          }
+        } else if (st.status === 'partial') {
+          const countStr =
+            st.translatedCount !== undefined && st.itemCount
+              ? `${st.translatedCount}/${st.itemCount}条`
+              : `${st.itemCount || 0}条`;
+          if (!errorDesc) {
+            errorDesc = `弹幕片 ${s.index + 1} 部分完成（${st.batchProgress || ''} · ${countStr}）：${st.error || '点击补翻'}`;
           }
         } else if (st.status === 'translating') {
           const batchStr = st.batchProgress ? ` 批 ${st.batchProgress}` : '';
@@ -631,12 +643,17 @@
           chip.classList.add('bq-st-current');
         }
         chip.textContent = String(s.index + 1);
+        const countLabel =
+          st.translatedCount !== undefined && st.itemCount
+            ? `${st.translatedCount}/${st.itemCount} 条`
+            : `${st.itemCount || 0} 条`;
         const statusTextMap = {
           idle: '待机（进入前一片后自动预载）',
           loading_seg: '拉取 B 站 seg.so 弹幕分段中',
           waiting_seg: '等待 B 站加载该 6 分钟弹幕分段',
           translating: `翻译中${st.batchProgress ? `（批 ${st.batchProgress}）` : ''}${st.model ? ` · ${st.model}` : ''}`,
-          ready: `已就绪（${st.itemCount || 0} 条${st.elapsedMs ? ` · ${(st.elapsedMs / 1000).toFixed(1)}s` : st.cached ? ' · 缓存' : ''}）`,
+          partial: `部分完成（${st.batchProgress || ''} · ${countLabel} · ${st.error || '点击补翻缺失部分'}）`,
+          ready: `已就绪（${countLabel}${st.elapsedMs ? ` · ${(st.elapsedMs / 1000).toFixed(1)}s` : st.cached ? ' · 缓存' : ''}）`,
           error: `失败: ${st.error || '点击重试'}`
         };
         chip.title = `弹幕片 ${s.index + 1} (${formatTimeShort(s.nomStart)} - ${formatTimeShort(s.nomEnd)})\n状态: ${statusTextMap[st.status] || st.status}`;

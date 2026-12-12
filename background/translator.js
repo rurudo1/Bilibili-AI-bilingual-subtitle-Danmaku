@@ -564,7 +564,8 @@ function formatSubtitleContextForDanmaku(subCues) {
     .join('\n');
 }
 
-async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, settings, signal) {
+async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, settings, signal, allowSplit = true) {
+  if (!Array.isArray(items) || items.length === 0) return [];
   const targetLang = getTargetLanguagePromptName(settings);
   const matchedGlossary = selectGlossaryForBatch(
     settings.glossary,
@@ -591,25 +592,101 @@ async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, se
   const sysPrompt = renderTemplate(settings.danmakuSystemPrompt || DEFAULT_DANMAKU_SYSTEM_PROMPT, vars);
   const usrPrompt = renderTemplate(settings.danmakuUserPrompt || DEFAULT_DANMAKU_USER_PROMPT, vars);
 
-  const rawContent = await callChatCompletions(
-    [
-      { role: 'system', content: sysPrompt },
-      { role: 'user', content: usrPrompt }
-    ],
-    settings,
-    signal,
-    {
-      useJsonMode: true,
-      modelOverride: settings.danmakuCustomModel || '',
-      usageKind: 'danmaku'
+  let transMap;
+  try {
+    const rawContent = await callChatCompletions(
+      [
+        { role: 'system', content: sysPrompt },
+        { role: 'user', content: usrPrompt }
+      ],
+      settings,
+      signal,
+      {
+        useJsonMode: true,
+        modelOverride: settings.danmakuCustomModel || '',
+        usageKind: 'danmaku'
+      }
+    );
+    transMap = extractTranslationMap(rawContent, items.length);
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err;
+    const msg = (err && err.message) || '';
+    const isFatalAuthOrBudget = /预算上限|尚未配置|\(401\)|\(403\)|\(404\)/.test(msg);
+    // Auto-bisect rescue: if a batch fails due to JSON truncation, content filter (e.g. DashScope DataInspectionFailed
+    // triggered by 1 edgy danmaku), or transient parse error, split into 2 halves so the clean half still succeeds!
+    if (allowSplit && !isFatalAuthOrBudget && items.length >= 12) {
+      const mid = Math.ceil(items.length / 2);
+      const leftItems = items.slice(0, mid);
+      const rightItems = items.slice(mid);
+      const rescued = [];
+      let leftErr = null;
+      let rightErr = null;
+      try {
+        rescued.push(...(await translateDanmakuSingleBatch(leftItems, subtitleContext, videoMeta, settings, signal, false)));
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        leftErr = e;
+      }
+      try {
+        rescued.push(...(await translateDanmakuSingleBatch(rightItems, subtitleContext, videoMeta, settings, signal, false)));
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        rightErr = e;
+      }
+      if (rescued.length > 0) return rescued;
+      throw rightErr || leftErr || err;
     }
-  );
+    throw err;
+  }
 
-  const transMap = extractTranslationMap(rawContent, items.length);
-  return items.map((d, idx) => ({
-    text: d.text,
-    trans: transMap.get(idx) || d.text
-  }));
+  // If the fast model dropped/skipped >= 20% of items (e.g., stopped halfway through JSON), retry ONLY the missing ones once!
+  const missingIndices = [];
+  for (let i = 0; i < items.length; i++) {
+    if (!transMap.has(i)) missingIndices.push(i);
+  }
+  if (missingIndices.length >= 3 && missingIndices.length < items.length && missingIndices.length / items.length >= 0.15) {
+    try {
+      const retryPayload = missingIndices.map((origIdx, j) => ({
+        id: j,
+        t: Math.floor(items[origIdx].time || 0),
+        text: items[origIdx].text
+      }));
+      const retryVars = Object.assign({}, vars, {
+        danmaku_json: JSON.stringify(retryPayload, null, 0)
+      });
+      const retryRaw = await callChatCompletions(
+        [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: renderTemplate(settings.danmakuUserPrompt || DEFAULT_DANMAKU_USER_PROMPT, retryVars) }
+        ],
+        settings,
+        signal,
+        {
+          useJsonMode: true,
+          modelOverride: settings.danmakuCustomModel || '',
+          usageKind: 'danmaku'
+        }
+      );
+      const retryMap = extractTranslationMap(retryRaw, retryPayload.length);
+      for (let j = 0; j < missingIndices.length; j++) {
+        const origIdx = missingIndices[j];
+        const found = retryMap.get(j) || retryMap.get(origIdx);
+        if (found) transMap.set(origIdx, found);
+      }
+    } catch {
+      // Keep already-translated items cleanly
+    }
+  }
+
+  // Return ONLY items that actually received a translation (never pollute dict with untranslated source text!)
+  const pairs = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const tr = transMap.get(idx);
+    if (tr && tr.trim()) {
+      pairs.push({ text: items[idx].text, trans: tr.trim() });
+    }
+  }
+  return pairs;
 }
 
 export async function translateDanmakuSlice({ items, subtitleContext, videoMeta, settings, signal }) {

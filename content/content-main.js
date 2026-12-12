@@ -1306,7 +1306,8 @@
       if (mySession !== sessionId) return;
 
       // If seg.so segment for this time range hasn't been fetched yet, do NOT permanently mark empty!
-      if (rawDanmakus.length === 0 && !danmakuManager.hasAllSegmentsLoaded(slice.nomStart, slice.nomEnd)) {
+      const allSegsLoaded = danmakuManager.hasAllSegmentsLoaded(slice.nomStart, slice.nomEnd);
+      if (rawDanmakus.length === 0 && !allSegsLoaded) {
         recordSliceFailure('waiting_for_seg', { segPending: true });
         return;
       }
@@ -1342,16 +1343,20 @@
 
       if (llmItems.length === 0) {
         danmakuManager.applyTranslations({}, selectedEvents);
-        danmakuManager.processedSlices.add(sliceIndex);
-        danmakuManager.failedSlices.delete(sliceIndex);
-        danmakuManager.sliceStates.set(sliceIndex, {
-          status: 'ready',
-          itemCount: selectedEvents.length,
-          elapsedMs: 0,
-          cached: false,
-          model: tCfg.model
-        });
-        renderDanmakuSlicesUi();
+        if (allSegsLoaded) {
+          danmakuManager.processedSlices.add(sliceIndex);
+          danmakuManager.failedSlices.delete(sliceIndex);
+          danmakuManager.sliceStates.set(sliceIndex, {
+            status: 'ready',
+            itemCount: selectedEvents.length,
+            elapsedMs: 0,
+            cached: false,
+            model: tCfg.model
+          });
+          renderDanmakuSlicesUi();
+        } else {
+          recordSliceFailure('waiting_for_seg', { segPending: true });
+        }
         return;
       }
 
@@ -1366,11 +1371,11 @@
         }
       }
 
-      // Progressive serial mini-batches:
+      // Progressive serial mini-batches (capped at 40 items/batch to prevent output truncation on fast models):
       // 1) Strictly 1 in-flight danmaku request at a time -> avoids DashScope QPS/concurrency throttling!
       // 2) Applies translations to the screen as soon as each mini-batch finishes (no waiting for entire 150s slice!).
       // 3) If user seeked into the middle of this slice, prioritize upcoming danmakus (>= currentTime - 3s) first!
-      const batchSize = Math.max(15, Math.min(80, Number(settings.danmakuBatchSize) || 50));
+      const batchSize = Math.max(12, Math.min(40, Number(settings.danmakuBatchSize) || 35));
       const batches = [];
       for (let i = 0; i < llmItems.length; i += batchSize) {
         batches.push(llmItems.slice(i, i + batchSize));
@@ -1445,13 +1450,17 @@
       }
 
       if (mySession !== sessionId) return;
-      if (okBatches > 0) {
-        const elapsedMs = Date.now() - startedAt;
+      const translatedCount = Object.keys(accumulatedDict).length;
+      const elapsedMs = Date.now() - startedAt;
+
+      if (okBatches === batches.length && allSegsLoaded) {
+        // ALL batches succeeded and all seg.so segments for this slice are loaded!
         danmakuManager.processedSlices.add(sliceIndex);
         danmakuManager.failedSlices.delete(sliceIndex);
         danmakuManager.sliceStates.set(sliceIndex, {
           status: 'ready',
           itemCount: llmItems.length,
+          translatedCount,
           elapsedMs,
           cached: false,
           model: tCfg.model
@@ -1465,10 +1474,48 @@
         });
         diag('DANMAKU_SLICE_DONE', {
           sliceIndex,
-          items: llmItems.length,
+          translated: `${translatedCount}/${llmItems.length}`,
           batches: `${okBatches}/${batches.length}`,
           elapsedMs,
           model: tCfg.model
+        });
+      } else if (okBatches > 0 && !allSegsLoaded) {
+        // Slice crossed a 6-minute seg.so boundary (e.g. 360s): first half is translated now,
+        // wait for Bilibili to load the next seg.so and auto-fill the remaining second half (0 duplicate cost)!
+        danmakuManager.failedSlices.set(sliceIndex, {
+          attempts: 0,
+          retryAfterMs: Date.now() + 5000,
+          permanent: false,
+          reason: 'seg_pending'
+        });
+        danmakuManager.sliceStates.set(sliceIndex, {
+          status: 'partial',
+          batchProgress: `批 ${okBatches}/${batches.length}`,
+          itemCount: llmItems.length,
+          translatedCount,
+          error: '前半已就绪，等待 B 站加载下一 6 分钟分段',
+          model: tCfg.model
+        });
+        renderDanmakuSlicesUi();
+        diag('DANMAKU_SLICE_PARTIAL_SEG', { sliceIndex, translated: `${translatedCount}/${llmItems.length}` });
+      } else if (okBatches > 0) {
+        // Partial batch failure: NEVER fake-green or cache incomplete half-slice!
+        // Already-translated items stay in memory; bounded retry or click will ONLY translate missing items!
+        recordSliceFailure(lastErrMsg || '部分批次翻译失败');
+        danmakuManager.sliceStates.set(sliceIndex, {
+          status: 'partial',
+          batchProgress: `批 ${okBatches}/${batches.length}`,
+          itemCount: llmItems.length,
+          translatedCount,
+          error: lastErrMsg || '后半批次失败，点击补翻',
+          model: tCfg.model
+        });
+        renderDanmakuSlicesUi();
+        diag('DANMAKU_SLICE_PARTIAL', {
+          sliceIndex,
+          translated: `${translatedCount}/${llmItems.length}`,
+          batches: `${okBatches}/${batches.length}`,
+          err: lastErrMsg
         });
       } else if (!wasAborted) {
         recordSliceFailure(lastErrMsg || '弹幕翻译失败');
