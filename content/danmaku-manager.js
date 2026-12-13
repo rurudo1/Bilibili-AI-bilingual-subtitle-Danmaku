@@ -52,13 +52,18 @@
     const state = { pos: start };
     const elem = {
       id: 0,
+      idStr: '',
       progress: 0,
       time: 0,
       mode: 1,
       fontsize: 25,
       color: 0xffffff,
       content: '',
-      weight: 1
+      weight: 1,
+      attr: 0,
+      likes: 0,
+      colorful: 0,
+      isHighLike: false
     };
 
     while (state.pos < end) {
@@ -85,11 +90,23 @@
         state.pos += len;
       } else if (fieldNum === 9 && wireType === 0) {
         elem.weight = readVarint(bytes, state);
+      } else if (fieldNum === 12 && wireType === 2) {
+        const len = readVarint(bytes, state);
+        elem.idStr = textDecoder.decode(bytes.subarray(state.pos, state.pos + len)).trim();
+        state.pos += len;
+      } else if (fieldNum === 13 && wireType === 0) {
+        elem.attr = readVarint(bytes, state);
+      } else if (fieldNum === 15 && wireType === 0) {
+        elem.likes = readVarint(bytes, state);
+      } else if (fieldNum === 24 && wireType === 0) {
+        elem.colorful = readVarint(bytes, state);
       } else {
         skipField(bytes, state, wireType);
       }
     }
 
+    // DMAttrHighLike = bit 2 (value 4) in Bilibili DanmakuElem.attr bitmask
+    elem.isHighLike = Math.floor((Number(elem.attr) || 0) / 4) % 2 === 1;
     return elem;
   }
 
@@ -216,17 +233,117 @@
   }
 
   function normalizeDanmakuKey(text) {
-    const raw = String(text || '').trim();
+    const raw = String(text || '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!raw) return '';
     // Strip trailing punctuation/whitespace so "豪", "豪!", "豪!!", "豪~~~" share 1 single translation & quota slot!
     const stripped = raw.replace(/[\s!！?？。.~～…、,，]+$/g, '').trim();
     return (stripped || raw).toLowerCase();
   }
 
-  function isSkippableSymbolOnly(text) {
+  function isSkippableSymbolOnly(text, maxLen = 65) {
     const t = String(text || '').trim();
-    if (!t || t.length > 65) return true;
+    if (!t || t.length > maxLen) return true;
     return /^[0-9\s.,?!！？。，…~\-_=+*/\\|()（）\[\]【】♥♡❤✨🔥👍👏😂🤣😭]+$/.test(t);
+  }
+
+  const DM_NODE_SELECTOR = '.bili-danmaku-x-dm, .bili-danmaku-x-high, .bili-dm, .b-danmaku';
+
+  const SKIP_TEXT_CLASS_LIST = [
+    'bq-dm-inline-trans',
+    'bili-danmaku-x-high-icon',
+    'bili-danmaku-x-high-plus',
+    'bili-danmaku-x-high-top-bg',
+    'bili-danmaku-x-like-icon',
+    'bili-danmaku-x-like-num',
+    'bili-danmaku-x-liked-icon',
+    'bili-danmaku-x-up-tip',
+    'bili-danmaku-x-actor-icon',
+    'bpx-player-dm-tip',
+    'tm-danmaku-badge',
+    'b-danmaku-high-plus',
+    'b-danmaku-liked-icon'
+  ];
+
+  function hasSkippedTextClass(el) {
+    if (!el || !el.classList) return false;
+    for (const cls of SKIP_TEXT_CLASS_LIST) {
+      if (el.classList.contains(cls)) return true;
+    }
+    return false;
+  }
+
+  function collectCleanTextFromNode(root) {
+    let out = '';
+    if (!root || !root.childNodes) return out;
+    for (const child of root.childNodes) {
+      if (child.nodeType === 3) {
+        out += child.textContent || '';
+      } else if (child.nodeType === 1) {
+        const tag = String(child.tagName || '').toUpperCase();
+        if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT') continue;
+        if (hasSkippedTextClass(child)) continue;
+        out += collectCleanTextFromNode(child);
+      }
+    }
+    return out;
+  }
+
+  function extractCleanDanmakuText(node) {
+    if (!node || node.nodeType !== 1) return '';
+    // Prefer Bilibili's dedicated text container for high-like thumbs-up & VIP colorful danmaku
+    if (typeof node.querySelector === 'function') {
+      const highText = node.querySelector('.bili-danmaku-x-high-text');
+      if (highText) {
+        const cleaned = collectCleanTextFromNode(highText).trim();
+        if (cleaned) return cleaned;
+      }
+      const vipText = node.querySelector('.bili-danmaku-x-dm-vip');
+      if (vipText) {
+        const cleaned = collectCleanTextFromNode(vipText).trim();
+        if (cleaned) return cleaned;
+      }
+    }
+    return collectCleanTextFromNode(node).trim();
+  }
+
+  function isHighLikeDomNode(node) {
+    if (!node || node.nodeType !== 1 || !node.classList) return false;
+    if (
+      node.classList.contains('bili-danmaku-x-high-top') ||
+      node.classList.contains('bili-danmaku-x-high') ||
+      node.classList.contains('bili-danmaku-x-like')
+    ) {
+      return true;
+    }
+    if (typeof node.querySelector === 'function') {
+      return Boolean(
+        node.querySelector('.bili-danmaku-x-high-icon, .bili-danmaku-x-high-text, .bili-danmaku-x-like-icon')
+      );
+    }
+    return false;
+  }
+
+  function mergeIntervals(ranges) {
+    if (!Array.isArray(ranges) || ranges.length === 0) return [];
+    const sorted = ranges
+      .filter((r) => Array.isArray(r) && Number.isFinite(r[0]) && Number.isFinite(r[1]) && r[1] > r[0])
+      .map((r) => [r[0], r[1]])
+      .sort((a, b) => a[0] - b[0]);
+    if (!sorted.length) return [];
+    const out = [sorted[0]];
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = out[out.length - 1];
+      const cur = sorted[i];
+      if (cur[0] <= prev[1] + 1) {
+        prev[1] = Math.max(prev[1], cur[1]);
+      } else {
+        out.push(cur);
+      }
+    }
+    return out;
   }
 
   function colorIntToHex(colorInt) {
@@ -239,14 +356,20 @@
     constructor() {
       this.cid = 0;
       this.segments = new Map(); // segIndex (1-based, 6min each) -> DanmakuElem[]
-      this.segmentSources = new Map(); // segIndex -> 'bridge_wbi' | 'direct_fallback'
+      this.segmentElemIds = new Map(); // segIndex -> Map<uid, DanmakuElem>
+      this.segmentWbiRanges = new Map(); // segIndex -> Array<[startSec, endSec]>
+      this.segmentHasFullFallback = new Set(); // segIndex where full 6-min non-WBI seg.so was merged
+      this.segmentSources = new Map(); // segIndex -> 'bridge_wbi' | 'direct_fallback' | 'merged'
       this.segLoading = new Map();
+      this.segFallbackLoading = new Map();
       this.translations = new Map(); // origText -> translatedText
       this.translatedEvents = []; // sorted [{ time, text, trans, color }]
       this.processedSlices = new Set(); // sliceIndex
       this.inflightSlices = new Set();
       this.failedSlices = new Map(); // sliceIndex -> { attempts, retryAfterMs, permanent }
       this.sliceStates = new Map(); // sliceIndex -> { status, batchProgress, itemCount, elapsedMs, model, error, cached }
+      this.onMissingHighLike = null; // optional callback (origText, timeSec) => void for live DOM rescue
+      this.rescuedHighLikeKeys = new Set();
 
       this.observer = null;
       this.observedContainer = null;
@@ -264,14 +387,19 @@
     resetForVideo(cid) {
       this.cid = Number(cid) || 0;
       this.segments.clear();
+      this.segmentElemIds.clear();
+      this.segmentWbiRanges.clear();
+      this.segmentHasFullFallback.clear();
       this.segmentSources.clear();
       this.segLoading.clear();
+      this.segFallbackLoading.clear();
       this.translations.clear();
       this.translatedEvents = [];
       this.processedSlices.clear();
       this.inflightSlices.clear();
       this.failedSlices.clear();
       this.sliceStates.clear();
+      this.rescuedHighLikeKeys.clear();
       this.lastPanelTime = -1;
       this.panelCursor = 0;
       this.domSyncActive = false;
@@ -280,75 +408,201 @@
       this.stripInlineDecorations();
     }
 
-    ingestCapturedSegment(cid, segIndex, base64) {
-      if (!base64) return { upgraded: false, segIndex: Number(segIndex) || 1, prevCount: 0, newCount: 0 };
-      if (this.cid && Number(cid) !== this.cid) {
-        return { upgraded: false, segIndex: Number(segIndex) || 1, prevCount: 0, newCount: 0 };
+    mergeElemsIntoSegment(segIndex, elems, source, meta = {}) {
+      const idx = Math.max(1, Number(segIndex) || 1);
+      let idMap = this.segmentElemIds.get(idx);
+      if (!idMap) {
+        idMap = new Map();
+        this.segmentElemIds.set(idx, idMap);
       }
+      const prevCount = idMap.size;
+      const hadFullFallback = this.segmentHasFullFallback.has(idx);
+      let addedCount = 0;
+      let addedHighLikeCount = 0;
+      let minAddedTime = Infinity;
+      let maxAddedTime = -1;
+
+      for (const el of elems || []) {
+        if (!el || !el.content) continue;
+        const key = el.idStr || (el.id ? String(el.id) : `${el.progress}|${el.content}`);
+        const existing = idMap.get(key);
+        if (!existing) {
+          idMap.set(key, el);
+          addedCount++;
+          if (el.isHighLike) addedHighLikeCount++;
+          if (el.time < minAddedTime) minAddedTime = el.time;
+          if (el.time > maxAddedTime) maxAddedTime = el.time;
+        } else {
+          if (el.isHighLike && !existing.isHighLike) {
+            existing.isHighLike = true;
+            existing.attr = (Number(existing.attr) || 0) | (Number(el.attr) || 4);
+            addedHighLikeCount++;
+            if (existing.time < minAddedTime) minAddedTime = existing.time;
+            if (existing.time > maxAddedTime) maxAddedTime = existing.time;
+          }
+          if ((Number(el.likes) || 0) > (Number(existing.likes) || 0)) {
+            existing.likes = el.likes;
+          }
+          if ((Number(el.weight) || 0) > (Number(existing.weight) || 0)) {
+            existing.weight = el.weight;
+          }
+        }
+      }
+
+      const merged = Array.from(idMap.values()).sort((a, b) => a.time - b.time);
+      this.segments.set(idx, merged);
+
+      if (source === 'bridge_wbi') {
+        const segStartSec = (idx - 1) * 360;
+        const segEndSec = idx * 360;
+        const isPartial = Boolean(meta && meta.isPartial && Number(meta.pe) > Number(meta.ps));
+        const rStart = isPartial ? Math.max(segStartSec, Number(meta.ps) / 1000) : segStartSec;
+        const rEnd = isPartial ? Math.min(segEndSec, Number(meta.pe) / 1000) : segEndSec;
+        const prevRanges = this.segmentWbiRanges.get(idx) || [];
+        prevRanges.push([rStart, rEnd]);
+        this.segmentWbiRanges.set(idx, mergeIntervals(prevRanges));
+        this.segmentSources.set(idx, hadFullFallback ? 'merged' : 'bridge_wbi');
+      } else if (source === 'direct_fallback') {
+        this.segmentHasFullFallback.add(idx);
+        const prevSrc = this.segmentSources.get(idx);
+        this.segmentSources.set(idx, prevSrc === 'bridge_wbi' || prevSrc === 'merged' ? 'merged' : 'direct_fallback');
+      }
+
+      const upgraded = Boolean(source === 'bridge_wbi' && (addedHighLikeCount > 0 || addedCount > 0));
+      return {
+        upgraded,
+        segIndex: idx,
+        prevCount,
+        newCount: merged.length,
+        addedCount,
+        addedHighLikeCount,
+        hadFullFallback,
+        minAddedTime: Number.isFinite(minAddedTime) ? minAddedTime : (idx - 1) * 360,
+        maxAddedTime: maxAddedTime >= 0 ? maxAddedTime : idx * 360
+      };
+    }
+
+    isRangeCoveredByWbi(segIndex, startSec, endSec) {
+      const idx = Math.max(1, Number(segIndex) || 1);
+      const ranges = this.segmentWbiRanges.get(idx);
+      if (!ranges || ranges.length === 0) return false;
+      const segStart = Math.max(startSec, (idx - 1) * 360);
+      const segEnd = Math.min(endSec, idx * 360);
+      if (segEnd <= segStart) return true;
+      for (const [a, b] of ranges) {
+        if (a <= segStart + 0.5 && b >= segEnd - 0.5) return true;
+      }
+      return false;
+    }
+
+    isRangeCoveredInSegment(segIndex, startSec, endSec) {
+      const idx = Math.max(1, Number(segIndex) || 1);
+      if (this.segmentHasFullFallback.has(idx)) return true;
+      return this.isRangeCoveredByWbi(idx, startSec, endSec);
+    }
+
+    ingestCapturedSegment(cid, segIndex, base64, meta = {}) {
       const idx = Number(segIndex) || 1;
+      const emptyRes = {
+        upgraded: false,
+        segIndex: idx,
+        prevCount: 0,
+        newCount: 0,
+        addedCount: 0,
+        addedHighLikeCount: 0,
+        hadFullFallback: false,
+        minAddedTime: (idx - 1) * 360,
+        maxAddedTime: idx * 360
+      };
+      if (!base64) return emptyRes;
+      if (this.cid && Number(cid) !== this.cid) return emptyRes;
       try {
         const elems = decodeDmSegMobileReply(base64ToUint8Array(base64));
-        const prev = this.segments.get(idx);
-        const prevCount = Array.isArray(prev) ? prev.length : 0;
-        const prevSrc = this.segmentSources.get(idx);
-        this.segments.set(idx, elems);
-        this.segmentSources.set(idx, 'bridge_wbi');
-        const upgraded = Boolean(prevSrc !== 'bridge_wbi' && elems.length > prevCount);
-        return { upgraded, segIndex: idx, prevCount, newCount: elems.length };
+        return this.mergeElemsIntoSegment(idx, elems, 'bridge_wbi', meta);
       } catch (err) {
         console.warn('[BiliQwen] 解析截获的弹幕分段失败:', err);
-        return { upgraded: false, segIndex: idx, prevCount: 0, newCount: 0 };
+        return emptyRes;
       }
     }
 
-    async fetchSegmentIfNeeded(segIndex, requestFromBridge) {
+    async fetchSegmentIfNeeded(segIndex, requestFromBridge, rangeStartSec, rangeEndSec) {
       const idx = Math.max(1, Number(segIndex) || 1);
-      if (this.segments.has(idx)) return this.segments.get(idx);
       if (!this.cid) return [];
-      if (this.segLoading.has(idx)) return this.segLoading.get(idx);
+      const reqStart = Number.isFinite(rangeStartSec) ? Math.max(rangeStartSec, (idx - 1) * 360) : (idx - 1) * 360;
+      const reqEnd = Number.isFinite(rangeEndSec) ? Math.min(rangeEndSec, idx * 360) : idx * 360;
+
+      if (this.isRangeCoveredInSegment(idx, reqStart, reqEnd) && this.segments.has(idx)) {
+        return this.segments.get(idx);
+      }
+
+      // 1. Pull any captured WBI chunks from page-bridge first (on seg 1 initial load, wait briefly if still loading)
+      if (typeof requestFromBridge === 'function' && !this.isRangeCoveredByWbi(idx, reqStart, reqEnd)) {
+        const ingestBridgeResp = (resp) => {
+          if (!resp) return false;
+          if (typeof resp === 'string') {
+            this.ingestCapturedSegment(this.cid, idx, resp, {});
+            return true;
+          }
+          if (Array.isArray(resp.chunks) && resp.chunks.length > 0) {
+            for (const ch of resp.chunks) {
+              if (ch && ch.base64) {
+                this.ingestCapturedSegment(this.cid, idx, ch.base64, ch);
+              }
+            }
+            return true;
+          }
+          if (resp.base64) {
+            this.ingestCapturedSegment(this.cid, idx, resp.base64, {});
+            return true;
+          }
+          return false;
+        };
+
+        const tries = idx === 1 && !this.segments.has(idx) ? 3 : 1;
+        for (let t = 0; t < tries; t++) {
+          if (this.isRangeCoveredByWbi(idx, reqStart, reqEnd)) break;
+          const resp = await requestFromBridge(this.cid, idx);
+          if (ingestBridgeResp(resp) && this.isRangeCoveredByWbi(idx, reqStart, reqEnd)) {
+            return this.segments.get(idx) || [];
+          }
+          if (t + 1 < tries && !this.segments.has(idx)) {
+            await new Promise((r) => setTimeout(r, 350));
+          }
+        }
+      }
+
+      if (this.isRangeCoveredInSegment(idx, reqStart, reqEnd) && this.segments.has(idx)) {
+        return this.segments.get(idx);
+      }
+
+      // 2. Supplemental full 6-minute non-WBI seg.so fetch when WBI only loaded a partial ps/pe chunk
+      // (e.g. pull_mode=1&ps=0&pe=120000 while we need 75~225s) or hasn't fetched this segment yet.
+      // Merged non-destructively so existing WBI danmakus are never lost!
+      if (this.segmentHasFullFallback.has(idx)) {
+        return this.segments.get(idx) || [];
+      }
+      if (this.segFallbackLoading.has(idx)) {
+        return this.segFallbackLoading.get(idx);
+      }
 
       const promise = (async () => {
         try {
-          // 1. Prefer Bilibili's own WBI seg.so captured by page-bridge (on seg 1, wait briefly if still loading)
-          if (typeof requestFromBridge === 'function') {
-            const tries = idx === 1 ? 3 : 1;
-            for (let t = 0; t < tries; t++) {
-              if (this.segments.has(idx)) return this.segments.get(idx);
-              const b64 = await requestFromBridge(this.cid, idx);
-              if (b64) {
-                const elems = decodeDmSegMobileReply(base64ToUint8Array(b64));
-                this.segments.set(idx, elems);
-                this.segmentSources.set(idx, 'bridge_wbi');
-                return elems;
-              }
-              if (t + 1 < tries) {
-                await new Promise((r) => setTimeout(r, 350));
-              }
-            }
-          }
-          if (this.segments.has(idx)) return this.segments.get(idx);
-          // 2. Fallback: direct fetch with Bilibili cookies
           const url = `https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=${encodeURIComponent(this.cid)}&segment_index=${idx}`;
           const res = await fetch(url, { credentials: 'include' });
-          if (!res.ok) return [];
+          if (!res.ok) return this.segments.get(idx) || [];
           const buf = await res.arrayBuffer();
           const elems = decodeDmSegMobileReply(new Uint8Array(buf));
-          // Do not overwrite if bridge_wbi arrived while direct fetch was in flight
-          if (this.segmentSources.get(idx) === 'bridge_wbi') {
-            return this.segments.get(idx) || elems;
-          }
-          this.segments.set(idx, elems);
-          this.segmentSources.set(idx, 'direct_fallback');
-          return elems;
+          this.mergeElemsIntoSegment(idx, elems, 'direct_fallback', {});
+          return this.segments.get(idx) || [];
         } catch (err) {
           console.warn(`[BiliQwen] 获取弹幕分段 ${idx} 失败:`, err);
-          return [];
+          return this.segments.get(idx) || [];
         } finally {
-          this.segLoading.delete(idx);
+          this.segFallbackLoading.delete(idx);
         }
       })();
 
-      this.segLoading.set(idx, promise);
+      this.segFallbackLoading.set(idx, promise);
       return promise;
     }
 
@@ -356,7 +610,11 @@
       const firstSeg = Math.max(1, Math.floor(startSec / 360) + 1);
       const lastSeg = Math.max(firstSeg, Math.floor(Math.max(startSec, endSec - 0.01) / 360) + 1);
       for (let s = firstSeg; s <= lastSeg; s++) {
-        if (!this.segments.has(s)) return false;
+        const segStart = Math.max(startSec, (s - 1) * 360);
+        const segEnd = Math.min(endSec, s * 360);
+        if (!this.segments.has(s) || !this.isRangeCoveredInSegment(s, segStart, segEnd)) {
+          return false;
+        }
       }
       return true;
     }
@@ -367,7 +625,9 @@
       const lastSeg = Math.max(firstSeg, Math.floor(Math.max(startSec, endSec - 0.01) / 360) + 1);
       const all = [];
       for (let s = firstSeg; s <= lastSeg; s++) {
-        const list = await this.fetchSegmentIfNeeded(s, requestFromBridge);
+        const segStart = Math.max(startSec, (s - 1) * 360);
+        const segEnd = Math.min(endSec, s * 360);
+        const list = await this.fetchSegmentIfNeeded(s, requestFromBridge, segStart, segEnd);
         for (const dm of list) {
           if (dm.time >= startSec && dm.time < endSec) {
             all.push(dm);
@@ -379,34 +639,43 @@
     }
 
     /**
-     * Select high-value danmakus within slice window with rate-limiting, dedup,
-     * user-editable 0-token static dictionary, and Glossary exact-match shortcut.
+     * Select high-value danmakus within slice window with:
+     * 1) 100% guaranteed selection for high-like thumbs-up danmakus (attr & 4, bypassing weight/quota caps)
+     * 2) Like-count & weight prioritized bucket selection for regular danmakus
+     * 3) User-editable 0-token static dictionary & Glossary exact-match shortcut.
      */
     selectCandidatesForSlice(danmakus, settings, videoMeta) {
       const maxPerSec = Math.max(0.2, Math.min(6, Number(settings.danmakuMaxPerSec) || 1.5));
       const minWeight = Math.max(1, Math.min(10, Number(settings.danmakuMinWeight) || 1));
       const useStatic = settings.danmakuUseStaticDict !== false;
       const targetLang = settings.targetLanguage || 'ko';
+      const activeDictText =
+        useStatic &&
+        globalScope.BiliQwenConfig &&
+        typeof globalScope.BiliQwenConfig.getDanmakuStaticDictForLang === 'function'
+          ? globalScope.BiliQwenConfig.getDanmakuStaticDictForLang(settings, targetLang)
+          : settings.danmakuStaticDictText;
 
       // Bucket by 2-second windows for smoother selection
       const bucketSizeSec = 2;
       const maxPerBucket = Math.max(1, Math.round(maxPerSec * bucketSizeSec));
       const buckets = new Map();
+      const highLikeList = [];
+      const highLikeStaticEvents = [];
 
       for (const dm of danmakus) {
         if (!dm.content) continue;
-        if (dm.weight < minWeight) continue;
+        const isHigh = Boolean(dm.isHighLike);
+
+        // High-like thumbs-up danmakus bypass minWeight filter!
+        if (!isHigh && dm.weight < minWeight) continue;
 
         // 1. User-editable 0-token danmaku dictionary & regex laughter shortcuts
         if (useStatic) {
-          const activeDictText =
-            globalScope.BiliQwenConfig &&
-            typeof globalScope.BiliQwenConfig.getDanmakuStaticDictForLang === 'function'
-              ? globalScope.BiliQwenConfig.getDanmakuStaticDictForLang(settings, targetLang)
-              : settings.danmakuStaticDictText;
           const hit = lookupStaticDanmaku(dm.content, targetLang, activeDictText);
           if (hit) {
             this.setTranslation(dm.content, hit);
+            if (isHigh) highLikeStaticEvents.push(dm);
             continue;
           }
         }
@@ -414,28 +683,64 @@
         const glossaryHit = lookupGlossaryExact(dm.content, settings.glossary, videoMeta);
         if (glossaryHit) {
           this.setTranslation(dm.content, glossaryHit);
+          if (isHigh) highLikeStaticEvents.push(dm);
           continue;
         }
-        if (isSkippableSymbolOnly(dm.content)) continue;
+        if (isSkippableSymbolOnly(dm.content, isHigh ? 120 : 65)) continue;
+
+        if (isHigh) {
+          highLikeList.push(dm);
+          continue;
+        }
 
         const bKey = Math.floor(dm.time / bucketSizeSec);
         if (!buckets.has(bKey)) buckets.set(bKey, []);
         buckets.get(bKey).push(dm);
       }
 
-      const selectedEvents = [];
-      const toTranslateMap = new Map(); // normKey -> { text, time }
+      const selectedEvents = [...highLikeStaticEvents];
+      const toTranslateMap = new Map(); // normKey -> { text, time, isHighLike, likes }
+      const highLikeKeysByBucket = new Map(); // bKey -> Set<normKey>
 
-      for (const list of buckets.values()) {
-        // Prefer higher weight, then moderate readable length (4~26 chars)
+      // Phase A: ALWAYS select every high-like (thumbs-up) danmaku with 0 quota drop!
+      highLikeList.sort((a, b) => a.time - b.time);
+      for (const dm of highLikeList) {
+        const normKey = normalizeDanmakuKey(dm.content);
+        if (!normKey) continue;
+        const bKey = Math.floor(dm.time / bucketSizeSec);
+        if (!highLikeKeysByBucket.has(bKey)) highLikeKeysByBucket.set(bKey, new Set());
+        highLikeKeysByBucket.get(bKey).add(normKey);
+
+        selectedEvents.push(dm);
+        if (!this.getTranslation(dm.content)) {
+          const prev = toTranslateMap.get(normKey);
+          if (!prev) {
+            toTranslateMap.set(normKey, {
+              text: dm.content,
+              time: dm.time,
+              isHighLike: true,
+              likes: Number(dm.likes) || 0
+            });
+          } else {
+            prev.isHighLike = true;
+            prev.likes = Math.max(prev.likes || 0, Number(dm.likes) || 0);
+          }
+        }
+      }
+
+      // Phase B: Select top normal danmakus per 2s bucket (prioritizing high likes, then weight, then readable length)
+      for (const [bKey, list] of buckets.entries()) {
         list.sort((a, b) => {
+          const likeA = Number(a.likes) || 0;
+          const likeB = Number(b.likes) || 0;
+          if (likeA !== likeB && (likeA >= 2 || likeB >= 2)) return likeB - likeA;
           if (b.weight !== a.weight) return b.weight - a.weight;
           const scoreA = a.content.length >= 4 && a.content.length <= 26 ? 1 : 0;
           const scoreB = b.content.length >= 4 && b.content.length <= 26 ? 1 : 0;
           return scoreB - scoreA;
         });
 
-        const seenInBucket = new Set();
+        const seenInBucket = new Set(highLikeKeysByBucket.get(bKey) || []);
         let picked = 0;
         for (const dm of list) {
           if (picked >= maxPerBucket) break;
@@ -446,7 +751,12 @@
 
           selectedEvents.push(dm);
           if (!this.getTranslation(dm.content) && !toTranslateMap.has(normKey)) {
-            toTranslateMap.set(normKey, { text: dm.content, time: dm.time });
+            toTranslateMap.set(normKey, {
+              text: dm.content,
+              time: dm.time,
+              isHighLike: false,
+              likes: Number(dm.likes) || 0
+            });
           }
         }
       }
@@ -454,7 +764,7 @@
       // Also include high-weight static-dict events (max 1 per 3s) in the floating panel
       const staticBuckets = new Set();
       for (const dm of danmakus) {
-        if (this.getTranslation(dm.content) && dm.weight >= minWeight) {
+        if (!dm.isHighLike && this.getTranslation(dm.content) && dm.weight >= minWeight) {
           const sb = Math.floor(dm.time / 3);
           if (!staticBuckets.has(sb)) {
             staticBuckets.add(sb);
@@ -561,11 +871,17 @@
 
     isDanmakuNode(node) {
       if (!node || node.nodeType !== 1 || !node.classList) return false;
-      return (
+      if (
         node.classList.contains('bili-danmaku-x-dm') ||
         node.classList.contains('bili-dm') ||
         node.classList.contains('b-danmaku')
-      );
+      ) {
+        return true;
+      }
+      if (node.classList.contains('bili-danmaku-x-high')) {
+        return !(node.parentElement && typeof node.parentElement.closest === 'function' && node.parentElement.closest('.bili-danmaku-x-dm'));
+      }
+      return false;
     }
 
     decorateSingleNode(node) {
@@ -576,7 +892,9 @@
       const wantPanel = this.displayMode === 'panel' || this.displayMode === 'both';
 
       // For modern bpx-player pooled nodes, clean up when hidden/recycled
-      if (node.classList.contains('bili-danmaku-x-dm') && !node.classList.contains('bili-danmaku-x-show')) {
+      const isModernPoolNode =
+        node.classList.contains('bili-danmaku-x-dm') || node.classList.contains('bili-danmaku-x-high');
+      if (isModernPoolNode && !node.classList.contains('bili-danmaku-x-show')) {
         const oldSpan = node.querySelector('.bq-dm-inline-trans');
         if (oldSpan) oldSpan.remove();
         delete node.dataset.bqDmOrig;
@@ -587,16 +905,8 @@
       this.domSyncActive = true;
       this.lastDomSyncMs = Date.now();
 
-      // Extract clean original text excluding our injected span
-      let origText = '';
-      for (const child of node.childNodes) {
-        if (child.nodeType === 3) {
-          origText += child.textContent;
-        } else if (child.nodeType === 1 && !child.classList.contains('bq-dm-inline-trans')) {
-          origText += child.textContent;
-        }
-      }
-      origText = origText.trim();
+      // Extract clean original text excluding icons, like counters, "+1" badges, UP tags, and our own span
+      const origText = extractCleanDanmakuText(node);
       if (!origText) return;
 
       const existingSpan = node.querySelector('.bq-dm-inline-trans');
@@ -611,10 +921,27 @@
         trans = lookupStaticDanmaku(origText, targetLang, dictText);
         if (trans) this.setTranslation(origText, trans);
       }
+      if (!trans && this.lastSettings && Array.isArray(this.lastSettings.glossary)) {
+        trans = lookupGlossaryExact(origText, this.lastSettings.glossary, null);
+        if (trans) this.setTranslation(origText, trans);
+      }
 
       if (!trans) {
         if (existingSpan) existingSpan.remove();
         delete node.dataset.bqDmOrig;
+        // Live insurance: if a thumbs-up high-like danmaku appears on screen without a translation yet,
+        // request an immediate deduplicated micro-batch rescue so it pops in while still visible (~4-5s)!
+        if (
+          typeof this.onMissingHighLike === 'function' &&
+          isHighLikeDomNode(node) &&
+          !isSkippableSymbolOnly(origText, 120)
+        ) {
+          const normKey = normalizeDanmakuKey(origText);
+          if (normKey && !this.rescuedHighLikeKeys.has(normKey)) {
+            this.rescuedHighLikeKeys.add(normKey);
+            this.onMissingHighLike(origText, this.lastPanelTime >= 0 ? this.lastPanelTime : 0);
+          }
+        }
         return;
       }
 
@@ -645,7 +972,13 @@
         const span = document.createElement('span');
         span.className = 'bq-dm-inline-trans';
         span.textContent = ` · ${trans}`;
-        node.appendChild(span);
+        // For high-like danmaku, insert right after .bili-danmaku-x-high-text so reverse-layout icons stay intact
+        const highTextEl = node.querySelector('.bili-danmaku-x-high-text');
+        if (highTextEl && typeof highTextEl.insertAdjacentElement === 'function') {
+          highTextEl.insertAdjacentElement('afterend', span);
+        } else {
+          node.appendChild(span);
+        }
       }
     }
 
@@ -653,7 +986,7 @@
       if (!this.enabled) return;
       const wrap = this.findDanmakuWrap();
       if (!wrap) return;
-      const nodes = wrap.querySelectorAll('.bili-danmaku-x-dm, .bili-dm, .b-danmaku');
+      const nodes = wrap.querySelectorAll(DM_NODE_SELECTOR);
       nodes.forEach((n) => this.decorateSingleNode(n));
     }
 
@@ -681,7 +1014,7 @@
           } else if (m.type === 'childList') {
             const targetDm =
               m.target && m.target.nodeType === 1
-                ? m.target.closest('.bili-danmaku-x-dm, .bili-dm, .b-danmaku')
+                ? m.target.closest(DM_NODE_SELECTOR)
                 : null;
             if (targetDm) {
               // Bilibili updated text child inside an existing pooled danmaku node
@@ -701,7 +1034,7 @@
                 if (this.isDanmakuNode(added)) {
                   this.decorateSingleNode(added);
                 } else if (!added.classList.contains('bq-dm-inline-trans')) {
-                  const inner = added.querySelectorAll && added.querySelectorAll('.bili-danmaku-x-dm, .bili-dm, .b-danmaku');
+                  const inner = added.querySelectorAll && added.querySelectorAll(DM_NODE_SELECTOR);
                   if (inner && inner.length) inner.forEach((n) => this.decorateSingleNode(n));
                 }
               }
@@ -709,7 +1042,7 @@
           } else if (m.type === 'characterData' && m.target && m.target.parentElement) {
             const parent = m.target.parentElement;
             if (!parent.classList.contains('bq-dm-inline-trans')) {
-              const dmNode = parent.closest('.bili-danmaku-x-dm, .bili-dm, .b-danmaku');
+              const dmNode = parent.closest(DM_NODE_SELECTOR);
               if (dmNode) this.decorateSingleNode(dmNode);
             }
           }
@@ -871,6 +1204,9 @@
     decodeDmSegMobileReply,
     lookupStaticDanmaku,
     lookupGlossaryExact,
-    parseStaticDictText
+    parseStaticDictText,
+    normalizeDanmakuKey,
+    extractCleanDanmakuText,
+    isHighLikeDomNode
   };
 })(window);

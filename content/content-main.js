@@ -8,6 +8,9 @@
   const BiliSubtitleOverlay = window.BiliSubtitleOverlay;
 
   const danmakuManager = new BiliDanmakuManager();
+  const pendingHighLikeRescue = new Map(); // normKey -> { text, time }
+  let highLikeRescueTimer = null;
+  let highLikeRescueSeq = 0;
 
   let settings = Config.mergeSettings({});
   let currentVideoKey = '';
@@ -202,7 +205,7 @@
       const fn = pageReqResolvers.get(payload.requestId);
       if (fn) {
         pageReqResolvers.delete(payload.requestId);
-        fn(payload.base64);
+        fn(payload);
       }
     } else if (type === 'SUBTITLE_BODY_RESPONSE' && payload) {
       const fn = pageReqResolvers.get(payload.requestId);
@@ -213,8 +216,18 @@
     } else if (type === 'SPA_URL_CHANGED' && payload) {
       handleSpaNavigation(payload);
     } else if (type === 'DANMAKU_SEG_CAPTURED' && payload) {
-      const capInfo = danmakuManager.ingestCapturedSegment(payload.cid, payload.segmentIndex, payload.base64);
-      // When Bilibili loads a new 6-minute seg.so (e.g. seg 2 at 6:00+) OR WBI seg upgrades a smaller fallback,
+      const capInfo = danmakuManager.ingestCapturedSegment(
+        payload.cid,
+        payload.segmentIndex,
+        payload.base64,
+        {
+          ps: payload.ps,
+          pe: payload.pe,
+          pullMode: payload.pullMode,
+          isPartial: payload.isPartial
+        }
+      );
+      // When Bilibili loads a new 6-minute seg.so OR a new pull_mode=1 ps/pe sub-chunk OR WBI adds high-like items,
       // wake up overlapping slices so newly discovered danmakus translate automatically (0 duplicate cost)!
       if (settings.danmakuEnabled && currentSnapshot && Number(payload.cid) === Number(currentSnapshot.cid)) {
         for (const [sIdx, info] of danmakuManager.failedSlices.entries()) {
@@ -222,9 +235,19 @@
             danmakuManager.failedSlices.delete(sIdx);
           }
         }
-        if (capInfo && capInfo.upgraded) {
-          const segStart = (capInfo.segIndex - 1) * 360;
-          const segEnd = capInfo.segIndex * 360;
+        const shouldWakeProcessed =
+          capInfo &&
+          capInfo.upgraded &&
+          (capInfo.addedHighLikeCount > 0 ||
+            capInfo.prevCount === 0 ||
+            !capInfo.hadFullFallback ||
+            capInfo.addedCount >= 25);
+        if (shouldWakeProcessed) {
+          const segStart = Math.max((capInfo.segIndex - 1) * 360, Number(capInfo.minAddedTime) || 0);
+          const segEnd = Math.min(
+            capInfo.segIndex * 360,
+            Math.max(segStart + 1, (Number(capInfo.maxAddedTime) || capInfo.segIndex * 360) + 1)
+          );
           const dmSlices = getEffectiveDanmakuSlices();
           for (const s of dmSlices) {
             if (s.nomEnd > segStart && s.nomStart < segEnd) {
@@ -234,6 +257,8 @@
           }
           diag('DANMAKU_SEG_UPGRADED', {
             segIndex: capInfo.segIndex,
+            addedCount: capInfo.addedCount,
+            addedHighLike: capInfo.addedHighLikeCount,
             prevCount: capInfo.prevCount,
             newCount: capInfo.newCount
           });
@@ -1343,31 +1368,46 @@
       const cached = opts.force ? null : await Cache.getDanmakuSlice(dmKey);
       if (mySession !== sessionId) return;
 
+      let activeLlmItems = llmItems;
+      const seedDict = {};
+
       if (cached && cached.dict) {
+        Object.assign(seedDict, cached.dict);
         danmakuManager.applyTranslations(cached.dict, selectedEvents);
-        danmakuManager.processedSlices.add(sliceIndex);
-        danmakuManager.failedSlices.delete(sliceIndex);
-        danmakuManager.sliceStates.set(sliceIndex, {
-          status: 'ready',
-          itemCount: Object.keys(cached.dict).length,
-          elapsedMs: 0,
-          cached: true,
-          model: tCfg.model
-        });
-        renderDanmakuSlicesUi();
-        return;
+        // Smart cache supplement: if old cache missed high-like thumbs-up danmakus or a newly-loaded WBI chunk
+        // added >=20% new items, translate ONLY the missing items (0 duplicate cost on already-cached lines)!
+        const remainingItems = llmItems.filter((it) => !danmakuManager.getTranslation(it.text));
+        const missingHighLike = remainingItems.filter((it) => it.isHighLike);
+        const needSupplement =
+          missingHighLike.length > 0 ||
+          remainingItems.length >= Math.max(8, Math.ceil(llmItems.length * 0.2));
+
+        if (!needSupplement && allSegsLoaded) {
+          danmakuManager.processedSlices.add(sliceIndex);
+          danmakuManager.failedSlices.delete(sliceIndex);
+          danmakuManager.sliceStates.set(sliceIndex, {
+            status: 'ready',
+            itemCount: Object.keys(cached.dict).length,
+            elapsedMs: 0,
+            cached: true,
+            model: tCfg.model
+          });
+          renderDanmakuSlicesUi();
+          return;
+        }
+        activeLlmItems = remainingItems;
       }
 
-      if (llmItems.length === 0) {
+      if (activeLlmItems.length === 0) {
         danmakuManager.applyTranslations({}, selectedEvents);
         if (allSegsLoaded) {
           danmakuManager.processedSlices.add(sliceIndex);
           danmakuManager.failedSlices.delete(sliceIndex);
           danmakuManager.sliceStates.set(sliceIndex, {
             status: 'ready',
-            itemCount: selectedEvents.length,
+            itemCount: Math.max(Object.keys(seedDict).length, selectedEvents.length),
             elapsedMs: 0,
-            cached: false,
+            cached: Object.keys(seedDict).length > 0,
             model: tCfg.model
           });
           renderDanmakuSlicesUi();
@@ -1390,25 +1430,28 @@
 
       // Progressive serial mini-batches (capped at 30 items/batch for high JSON reliability & fast streaming):
       // 1) Strictly 1 in-flight danmaku request at a time -> avoids DashScope QPS/concurrency throttling!
-      // 2) Applies translations to the screen as soon as each mini-batch finishes (no waiting for entire 150s slice!).
+      // 2) ALWAYS front-load high-like thumbs-up danmakus into the VERY FIRST batch (~500ms turnaround!).
       // 3) If user seeked into the middle of this slice, prioritize upcoming danmakus (>= currentTime - 3s) first!
       const batchSize = Math.max(12, Math.min(30, Number(settings.danmakuBatchSize) || 30));
-      const batches = [];
-      for (let i = 0; i < llmItems.length; i += batchSize) {
-        batches.push(llmItems.slice(i, i + batchSize));
+      const curT = videoEl ? videoEl.currentTime : 0;
+      const inCurrentSlice = curT >= slice.nomStart && curT < slice.nomEnd;
+
+      const highLikeItems = activeLlmItems.filter((d) => d.isHighLike);
+      const normalItems = activeLlmItems.filter((d) => !d.isHighLike);
+      let orderedItems;
+      if (inCurrentSlice) {
+        const upcomingHigh = highLikeItems.filter((d) => d.time >= curT - 5);
+        const earlierHigh = highLikeItems.filter((d) => d.time < curT - 5);
+        const upcomingNormal = normalItems.filter((d) => d.time >= curT - 3);
+        const earlierNormal = normalItems.filter((d) => d.time < curT - 3);
+        orderedItems = [...upcomingHigh, ...earlierHigh, ...upcomingNormal, ...earlierNormal];
+      } else {
+        orderedItems = [...highLikeItems, ...normalItems];
       }
 
-      const curT = videoEl ? videoEl.currentTime : 0;
-      if (batches.length > 1 && curT >= slice.nomStart && curT < slice.nomEnd) {
-        const upcoming = [];
-        const earlier = [];
-        for (const b of batches) {
-          const batchMaxT = b.length ? b[b.length - 1].time : 0;
-          if (batchMaxT >= curT - 3) upcoming.push(b);
-          else earlier.push(b);
-        }
-        batches.length = 0;
-        batches.push(...upcoming, ...earlier);
+      const batches = [];
+      for (let i = 0; i < orderedItems.length; i += batchSize) {
+        batches.push(orderedItems.slice(i, i + batchSize));
       }
 
       const startedAt = Date.now();
@@ -1422,7 +1465,7 @@
         danmakuManager.sliceStates.set(sliceIndex, {
           status: 'translating',
           batchProgress: `${bIdx + 1}/${batches.length}`,
-          itemCount: llmItems.length,
+          itemCount: activeLlmItems.length,
           model: tCfg.model
         });
         renderDanmakuSlicesUi();
@@ -1469,13 +1512,13 @@
       if (mySession !== sessionId) return;
       const translatedCount = Object.keys(accumulatedDict).length;
       const elapsedMs = Date.now() - startedAt;
-      const missingCount = Math.max(0, llmItems.length - translatedCount);
-      const coverage = llmItems.length > 0 ? translatedCount / llmItems.length : 1;
+      const missingCount = Math.max(0, activeLlmItems.length - translatedCount);
+      const coverage = activeLlmItems.length > 0 ? translatedCount / activeLlmItems.length : 1;
       const hasSignificantDrop = missingCount >= 3 && coverage < 0.85;
 
-      // Build complete slice dictionary merging previous passes + this pass for accurate IndexedDB caching
+      // Build complete slice dictionary merging cached pass + previous passes + this pass for accurate IndexedDB caching
       const buildFullSliceDict = () => {
-        const merged = Object.assign({}, accumulatedDict);
+        const merged = Object.assign({}, seedDict, accumulatedDict);
         for (const ev of selectedEvents) {
           if (ev && ev.content && !merged[ev.content]) {
             const tr = danmakuManager.getTranslation(ev.content);
@@ -1491,7 +1534,7 @@
         danmakuManager.failedSlices.delete(sliceIndex);
         danmakuManager.sliceStates.set(sliceIndex, {
           status: 'ready',
-          itemCount: llmItems.length,
+          itemCount: activeLlmItems.length,
           translatedCount,
           elapsedMs,
           cached: false,
@@ -1506,7 +1549,8 @@
         });
         diag('DANMAKU_SLICE_DONE', {
           sliceIndex,
-          translated: `${translatedCount}/${llmItems.length}`,
+          translated: `${translatedCount}/${activeLlmItems.length}`,
+          highLike: highLikeItems.length,
           batches: `${okBatches}/${batches.length}`,
           elapsedMs,
           model: tCfg.model
@@ -1523,13 +1567,13 @@
         danmakuManager.sliceStates.set(sliceIndex, {
           status: 'partial',
           batchProgress: `批 ${okBatches}/${batches.length}`,
-          itemCount: llmItems.length,
+          itemCount: activeLlmItems.length,
           translatedCount,
           error: '前半已就绪，等待 B 站加载下一 6 分钟分段',
           model: tCfg.model
         });
         renderDanmakuSlicesUi();
-        diag('DANMAKU_SLICE_PARTIAL_SEG', { sliceIndex, translated: `${translatedCount}/${llmItems.length}` });
+        diag('DANMAKU_SLICE_PARTIAL_SEG', { sliceIndex, translated: `${translatedCount}/${activeLlmItems.length}` });
       } else if (okBatches > 0) {
         // Either some batch failed OR >=15% of items were silently dropped by the model/bisect!
         // NEVER fake-green! Schedule bounded auto-retry (which ONLY sends the still-missing items -> 0 duplicate cost!).
@@ -1540,7 +1584,7 @@
         danmakuManager.sliceStates.set(sliceIndex, {
           status: 'partial',
           batchProgress: `批 ${okBatches}/${batches.length}`,
-          itemCount: llmItems.length,
+          itemCount: activeLlmItems.length,
           translatedCount,
           error: willRetry ? `${reason}（即将自动补翻缺失部分）` : `${reason}（点击橙块手动补翻）`,
           model: tCfg.model
@@ -1548,7 +1592,7 @@
         renderDanmakuSlicesUi();
         diag('DANMAKU_SLICE_PARTIAL', {
           sliceIndex,
-          translated: `${translatedCount}/${llmItems.length}`,
+          translated: `${translatedCount}/${activeLlmItems.length}`,
           batches: `${okBatches}/${batches.length}`,
           willRetry,
           err: reason
@@ -1578,6 +1622,110 @@
       }
     }
   }
+
+  async function flushPendingHighLikeRescue() {
+    highLikeRescueTimer = null;
+    if (!settings.danmakuEnabled || document.hidden || extensionInvalidated) {
+      pendingHighLikeRescue.clear();
+      return;
+    }
+    if (!currentSnapshot || !currentSnapshot.cid) {
+      pendingHighLikeRescue.clear();
+      return;
+    }
+    const tCfg = Config.getEffectiveDanmakuTranslateConfig(settings);
+    if (!tCfg.apiKey) {
+      pendingHighLikeRescue.clear();
+      return;
+    }
+
+    const batch = [];
+    for (const [k, item] of pendingHighLikeRescue.entries()) {
+      pendingHighLikeRescue.delete(k);
+      if (!item || !item.text) continue;
+      // Skip if the regular slice batch already filled this translation during debounce!
+      if (danmakuManager.getTranslation(item.text)) continue;
+      batch.push(item);
+      if (batch.length >= 6) break;
+    }
+    if (pendingHighLikeRescue.size > 0) {
+      highLikeRescueTimer = setTimeout(flushPendingHighLikeRescue, 200);
+    }
+    if (!batch.length) return;
+
+    const mySession = sessionId;
+    const minT = Math.min(...batch.map((d) => Number(d.time) || 0)) - 12;
+    const maxT = Math.max(...batch.map((d) => Number(d.time) || 0)) + 12;
+    const localSubCtx = Array.isArray(mergedCues)
+      ? mergedCues.filter((c) => c.end >= minT && c.start <= maxT).slice(0, 15)
+      : [];
+
+    try {
+      const resp = await safeSendMessage({
+        type: 'RUN_TRANSLATE_DANMAKU',
+        sessionKey: currentVideoKey,
+        sliceIndex: `highlike_${++highLikeRescueSeq}`,
+        items: batch,
+        subtitleContext: localSubCtx,
+        videoMeta: {
+          title: currentSnapshot.title || '',
+          desc: currentSnapshot.desc || '',
+          owner: currentSnapshot.owner || ''
+        }
+      });
+      if (mySession !== sessionId) return;
+      if (resp && resp.ok && resp.dict && Object.keys(resp.dict).length > 0) {
+        danmakuManager.applyTranslations(resp.dict);
+        refreshOverlayBilling();
+        diag('DANMAKU_HIGHLIKE_RESCUE', {
+          count: Object.keys(resp.dict).length,
+          sample: batch[0] ? batch[0].text.slice(0, 20) : ''
+        });
+        // Merge rescued high-like items into existing slice cache if present so future replays are 0-token hits
+        const dmSlices = getEffectiveDanmakuSlices();
+        const dmSig = Config.getDanmakuCacheSignature(settings, currentSnapshot.title);
+        const touchedSlices = new Set();
+        for (const it of batch) {
+          for (const s of dmSlices) {
+            if (it.time < s.nomEnd || s.isLast) {
+              touchedSlices.add(s.index);
+              break;
+            }
+          }
+        }
+        for (const sIdx of touchedSlices) {
+          const dmKey = Cache.makeDanmakuKey(currentVideoKey, dmSig, sIdx);
+          const prevCached = await Cache.getDanmakuSlice(dmKey);
+          if (mySession !== sessionId) return;
+          if (prevCached && prevCached.dict) {
+            await Cache.putDanmakuSlice({
+              key: dmKey,
+              videoKey: currentVideoKey,
+              sliceIndex: sIdx,
+              dict: Object.assign({}, prevCached.dict, resp.dict)
+            });
+          }
+        }
+      }
+    } catch {
+      // Non-fatal rescue fallback
+    }
+  }
+
+  danmakuManager.onMissingHighLike = (origText, timeSec) => {
+    if (!settings.danmakuEnabled || document.hidden || extensionInvalidated) return;
+    if (!currentSnapshot || !currentSnapshot.cid) return;
+    const t = Number.isFinite(timeSec) && timeSec > 0 ? timeSec : videoEl ? videoEl.currentTime : 0;
+    const key =
+      window.BiliQwenDanmaku && typeof window.BiliQwenDanmaku.normalizeDanmakuKey === 'function'
+        ? window.BiliQwenDanmaku.normalizeDanmakuKey(origText)
+        : String(origText || '').trim().toLowerCase();
+    if (!key) return;
+    pendingHighLikeRescue.set(key, { text: origText, time: t, isHighLike: true });
+    if (!highLikeRescueTimer) {
+      highLikeRescueTimer = setTimeout(flushPendingHighLikeRescue, 150);
+    }
+  };
 
   let lastDmRenderedSliceIdx = -1;
 
@@ -1798,6 +1946,11 @@
 
   function resetVideoRuntimeState({ keepResumeFlag = false, newVideoKey = '', newCid = 0 } = {}) {
     clearSpaTimers();
+    if (highLikeRescueTimer) {
+      clearTimeout(highLikeRescueTimer);
+      highLikeRescueTimer = null;
+    }
+    pendingHighLikeRescue.clear();
     const prevVideoKey = currentVideoKey;
     const wasActive = isEnabled || resumeOnNextVideoReady;
     // ALWAYS clear runtime state & screen cues synchronously FIRST (never let an external error block cleanup!)

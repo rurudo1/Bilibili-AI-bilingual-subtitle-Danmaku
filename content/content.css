@@ -421,6 +421,7 @@
 /* Inline translation appended to native Bilibili flying danmaku */
 .bq-dm-inline-trans {
   display: inline;
+  flex-shrink: 0;
   font-size: 0.86em;
   color: #fde68a;
   font-weight: 500;

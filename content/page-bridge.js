@@ -12,7 +12,7 @@
     officialSubtitleByCid: new Map(), // cid -> { cid, aid, bvid, hasSubs, tracks }
     subtitleUrlOwnerCid: new Map(), // subtitle pathname -> first seen owner cid (prevents cross-cid reuse!)
     capturedSubtitleBodies: new Map(), // urlWithoutQuery -> body[]
-    danmakuSegs: new Map(), // `${cid}:${segIdx}` -> base64
+    danmakuSegs: new Map(), // `${cid}:${segIdx}` -> Map<chunkKey, { base64, ps, pe, pullMode, isPartial }>
     lastNormalizedRoute: ''
   };
 
@@ -93,9 +93,42 @@
       const oid = Number(parsedUrl.searchParams.get('oid')) || 0;
       const segIdx = Number(parsedUrl.searchParams.get('segment_index')) || 1;
       if (!oid) return;
+      const rawPs = parsedUrl.searchParams.get('ps');
+      const rawPe = parsedUrl.searchParams.get('pe');
+      const ps = rawPs !== null ? Number(rawPs) : 0;
+      const pe = rawPe !== null ? Number(rawPe) : 0;
+      const pullMode = Number(parsedUrl.searchParams.get('pull_mode')) || 0;
+      const isPartial = Boolean(Number.isFinite(ps) && Number.isFinite(pe) && pe > 0 && pe > ps);
+      const chunkKey = isPartial ? `${ps}:${pe}` : 'full';
       const b64 = uint8ToBase64(new Uint8Array(arrayBuffer));
-      state.danmakuSegs.set(`${oid}:${segIdx}`, b64);
-      postToContent('DANMAKU_SEG_CAPTURED', { cid: oid, segmentIndex: segIdx, base64: b64 });
+      const segKey = `${oid}:${segIdx}`;
+      let chunkMap = state.danmakuSegs.get(segKey);
+      if (!chunkMap) {
+        chunkMap = new Map();
+        state.danmakuSegs.set(segKey, chunkMap);
+        // Bound in-memory cache to last 24 segment keys across SPA navigations
+        if (state.danmakuSegs.size > 24) {
+          const oldestKey = state.danmakuSegs.keys().next().value;
+          if (oldestKey !== undefined) state.danmakuSegs.delete(oldestKey);
+        }
+      }
+      const chunk = {
+        base64: b64,
+        ps: isPartial ? ps : 0,
+        pe: isPartial ? pe : 0,
+        pullMode,
+        isPartial
+      };
+      chunkMap.set(chunkKey, chunk);
+      postToContent('DANMAKU_SEG_CAPTURED', {
+        cid: oid,
+        segmentIndex: segIdx,
+        base64: b64,
+        ps: chunk.ps,
+        pe: chunk.pe,
+        pullMode: chunk.pullMode,
+        isPartial: chunk.isPartial
+      });
     } catch {
       // Ignore
     }
@@ -565,9 +598,12 @@
       }
     } else if (event.data.type === 'REQUEST_DANMAKU_SEG') {
       const key = `${event.data.cid}:${event.data.segmentIndex}`;
+      const chunkMap = state.danmakuSegs.get(key);
+      const chunks = chunkMap ? Array.from(chunkMap.values()) : [];
       postToContent('DANMAKU_SEG_RESPONSE', {
         requestId: event.data.requestId,
-        base64: state.danmakuSegs.get(key) || null
+        chunks,
+        base64: chunks.length ? chunks[chunks.length - 1].base64 : null
       });
     } else if (event.data.type === 'REQUEST_SUBTITLE_BODY') {
       const urlStr = event.data.url || '';
