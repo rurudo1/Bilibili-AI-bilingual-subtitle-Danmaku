@@ -126,6 +126,29 @@ function extractTranslationMap(rawContent, expectedCount) {
     }
   }
 
+  // Recovery pass for slightly malformed or truncated JSON arrays (e.g. 1 unescaped quote or truncated end):
+  // Extract every valid {"id": N, "text": "..."} pair individually instead of failing the entire batch!
+  const pairRegex = /"id"\s*:\s*(\d+)\s*,\s*"(?:text|translation|trans|target)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+  const recoveredMap = new Map();
+  let pm;
+  while ((pm = pairRegex.exec(cleaned)) !== null) {
+    const id = Number(pm[1]);
+    try {
+      const val = JSON.parse(`"${pm[2]}"`).trim();
+      if (Number.isInteger(id) && val) {
+        recoveredMap.set(id, val);
+      }
+    } catch {
+      const fallbackVal = pm[2].replace(/\\"/g, '"').replace(/\\n/g, ' ').trim();
+      if (Number.isInteger(id) && fallbackVal) {
+        recoveredMap.set(id, fallbackVal);
+      }
+    }
+  }
+  if (recoveredMap.size > 0) {
+    return recoveredMap;
+  }
+
   // Fallback: line-by-line if exact count matches
   const nonEmptyLines = cleaned
     .split(/\r?\n/)

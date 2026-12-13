@@ -239,6 +239,7 @@
     constructor() {
       this.cid = 0;
       this.segments = new Map(); // segIndex (1-based, 6min each) -> DanmakuElem[]
+      this.segmentSources = new Map(); // segIndex -> 'bridge_wbi' | 'direct_fallback'
       this.segLoading = new Map();
       this.translations = new Map(); // origText -> translatedText
       this.translatedEvents = []; // sorted [{ time, text, trans, color }]
@@ -263,6 +264,7 @@
     resetForVideo(cid) {
       this.cid = Number(cid) || 0;
       this.segments.clear();
+      this.segmentSources.clear();
       this.segLoading.clear();
       this.translations.clear();
       this.translatedEvents = [];
@@ -279,13 +281,23 @@
     }
 
     ingestCapturedSegment(cid, segIndex, base64) {
-      if (!base64) return;
-      if (this.cid && Number(cid) !== this.cid) return;
+      if (!base64) return { upgraded: false, segIndex: Number(segIndex) || 1, prevCount: 0, newCount: 0 };
+      if (this.cid && Number(cid) !== this.cid) {
+        return { upgraded: false, segIndex: Number(segIndex) || 1, prevCount: 0, newCount: 0 };
+      }
+      const idx = Number(segIndex) || 1;
       try {
         const elems = decodeDmSegMobileReply(base64ToUint8Array(base64));
-        this.segments.set(Number(segIndex) || 1, elems);
+        const prev = this.segments.get(idx);
+        const prevCount = Array.isArray(prev) ? prev.length : 0;
+        const prevSrc = this.segmentSources.get(idx);
+        this.segments.set(idx, elems);
+        this.segmentSources.set(idx, 'bridge_wbi');
+        const upgraded = Boolean(prevSrc !== 'bridge_wbi' && elems.length > prevCount);
+        return { upgraded, segIndex: idx, prevCount, newCount: elems.length };
       } catch (err) {
         console.warn('[BiliQwen] 解析截获的弹幕分段失败:', err);
+        return { upgraded: false, segIndex: idx, prevCount: 0, newCount: 0 };
       }
     }
 
@@ -297,22 +309,36 @@
 
       const promise = (async () => {
         try {
-          // 1. Check if page-bridge already captured this segment
+          // 1. Prefer Bilibili's own WBI seg.so captured by page-bridge (on seg 1, wait briefly if still loading)
           if (typeof requestFromBridge === 'function') {
-            const b64 = await requestFromBridge(this.cid, idx);
-            if (b64) {
-              const elems = decodeDmSegMobileReply(base64ToUint8Array(b64));
-              this.segments.set(idx, elems);
-              return elems;
+            const tries = idx === 1 ? 3 : 1;
+            for (let t = 0; t < tries; t++) {
+              if (this.segments.has(idx)) return this.segments.get(idx);
+              const b64 = await requestFromBridge(this.cid, idx);
+              if (b64) {
+                const elems = decodeDmSegMobileReply(base64ToUint8Array(b64));
+                this.segments.set(idx, elems);
+                this.segmentSources.set(idx, 'bridge_wbi');
+                return elems;
+              }
+              if (t + 1 < tries) {
+                await new Promise((r) => setTimeout(r, 350));
+              }
             }
           }
-          // 2. Direct fetch with Bilibili cookies
+          if (this.segments.has(idx)) return this.segments.get(idx);
+          // 2. Fallback: direct fetch with Bilibili cookies
           const url = `https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=${encodeURIComponent(this.cid)}&segment_index=${idx}`;
           const res = await fetch(url, { credentials: 'include' });
           if (!res.ok) return [];
           const buf = await res.arrayBuffer();
           const elems = decodeDmSegMobileReply(new Uint8Array(buf));
+          // Do not overwrite if bridge_wbi arrived while direct fetch was in flight
+          if (this.segmentSources.get(idx) === 'bridge_wbi') {
+            return this.segments.get(idx) || elems;
+          }
           this.segments.set(idx, elems);
+          this.segmentSources.set(idx, 'direct_fallback');
           return elems;
         } catch (err) {
           console.warn(`[BiliQwen] 获取弹幕分段 ${idx} 失败:`, err);
