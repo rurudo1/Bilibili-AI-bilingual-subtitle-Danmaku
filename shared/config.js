@@ -122,7 +122,7 @@ Nearby Video Subtitles (context of what is happening right now, do NOT translate
 Bilibili Danmaku to translate into {{target_lang}} (JSON array):
 {{danmaku_json}}`;
 
-  const DEFAULT_SYSTEM_PROMPT = `You are an expert Bilibili video subtitle localizer translating into {{target_lang}}.
+  const LEGACY_V2_SYSTEM_PROMPT = `You are an expert Bilibili video subtitle localizer translating into {{target_lang}}.
 
 [Core Execution Rules]
 - Treat each item in the input subtitle array as a timed translation unit while using the batch lines and read-only previous context to resolve pronouns, jokes, callbacks, and unmistakable ASR homophone typos.
@@ -148,7 +148,7 @@ Bilibili Danmaku to translate into {{target_lang}} (JSON array):
   * For proper nouns not in the Glossary: choose the single most established, authoritative translation in the {{target_lang}} community. Do NOT invent decorative synonyms across different lines.
   * If a niche term, gamer slang, or acronym has no widely accepted {{target_lang}} counterpart, RETAIN THE ORIGINAL CAPITALIZED/ENGLISH FORM instead of forcing an arbitrary literal translation.`;
 
-  const DEFAULT_USER_PROMPT = `Translate to {{target_lang}} (matching the source style, register, and emotional intensity adaptively):
+  const LEGACY_V2_USER_PROMPT = `Translate to {{target_lang}} (matching the source style, register, and emotional intensity adaptively):
 
 [Global Context Anchor]
 Video Title: {{video_title}}
@@ -161,6 +161,15 @@ Video Description: {{video_desc}}
 {{context}}
 
 [Subtitles to Translate (JSON Array — Preserve Every id 1-to-1)]
+{{subtitles_json}}`;
+
+  const DEFAULT_SYSTEM_PROMPT = `Translate Bilibili subtitles into concise, natural {{target_lang}}. Match the tone and slang, follow the glossary, preserve names, code and placeholders, and fix only obvious ASR errors. Return one translation per id in order. Output JSON only: {"translations":[{"id":0,"text":"..."}]}`;
+
+  const DEFAULT_USER_PROMPT = `Title: {{video_title}}
+Glossary: {{glossary}}
+Context (reference only):
+{{context}}
+Subtitles:
 {{subtitles_json}}`;
 
   const DEFAULT_DANMAKU_STATIC_PRESETS = {
@@ -463,12 +472,13 @@ awsl|好可爱=Too cute, I died 😍
     translateModel: 'qwen-plus',
     translateTemperature: 0.3,
     translateReasoningEffort: '', // '' | 'minimal' | 'low' | 'medium' | 'high'
+    subtitleDisableThinking: true, // For supported models when no explicit effort was selected
 
     // Target language & batching
     targetLanguage: 'ko',
     customTargetLanguage: '',
-    batchSize: 45,
-    contextLines: 4,
+    batchSize: 60,
+    contextLines: 2,
     translateConcurrency: 2,
     onlyMatchedGlossary: true,
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
@@ -485,9 +495,10 @@ awsl|好可爱=Too cute, I died 😍
     // Slicing & prefetch strategy
     preferOfficialSubtitles: true, // Prefer Bilibili built-in human/official subtitles (0 ASR cost)
     useBilibiliAiSubtitles: true, // Also reuse Bilibili built-in ai-zh subtitles (0 ASR cost)
+    allowAsrFallback: true, // When disabled, require a manual ASR switch
     firstSliceSeconds: 75,
     sliceSeconds: 150,
-    prefetchLeadSeconds: 50,
+    prefetchLeadSeconds: 15, // 0 disables prefetch
     sliceOverlapSeconds: 2.5,
     maxSentenceChars: 34,
     autoStartWhenNoSubtitle: false,
@@ -510,7 +521,9 @@ awsl|好可爱=Too cute, I died 😍
 
     // Billing / budget tracking
     monthlyBudgetUsd: 10,
-    enforceBudgetLimit: true, // Hard-stop translation requests when monthly USD reaches budget
+    enforceBudgetLimit: true, // Local estimate only, unpriced calls cannot be included
+    asrUsdPerHour: '', // Optional USD estimate per hour of audio
+    asrMonthlyMinutesLimit: 0, // Independent ASR cap, 0 disables it
     customPriceInputPerM: '', // Optional override USD per 1M input tokens
     customPriceOutputPerM: '', // Optional override USD per 1M output tokens
 
@@ -626,11 +639,11 @@ awsl|好可爱=Too cute, I died 😍
     ) {
       merged.danmakuStaticDictByLang[activeLang] = merged.danmakuStaticDictText;
     }
-    // Seamlessly upgrade untouched v1 default prompts to the enhanced v2 prompts
-    if (merged.systemPrompt === LEGACY_V1_SYSTEM_PROMPT) {
+    // Only replace exact stock templates. Keep custom prompts and saved batch settings.
+    if (merged.systemPrompt === LEGACY_V1_SYSTEM_PROMPT || merged.systemPrompt === LEGACY_V2_SYSTEM_PROMPT) {
       merged.systemPrompt = DEFAULT_SYSTEM_PROMPT;
     }
-    if (merged.userPrompt === LEGACY_V1_USER_PROMPT) {
+    if (merged.userPrompt === LEGACY_V1_USER_PROMPT || merged.userPrompt === LEGACY_V2_USER_PROMPT) {
       merged.userPrompt = DEFAULT_USER_PROMPT;
     }
     if (merged.danmakuSystemPrompt === LEGACY_V1_DANMAKU_SYSTEM_PROMPT) {
@@ -667,8 +680,9 @@ awsl|好可爱=Too cute, I died 😍
         tCfg.model,
         settings.batchSize,
         settings.contextLines,
-        settings.systemPrompt,
-        settings.userPrompt,
+        // Keep completed translations reusable when an untouched v2 prompt migrates.
+        settings.systemPrompt === DEFAULT_SYSTEM_PROMPT ? LEGACY_V2_SYSTEM_PROMPT : settings.systemPrompt,
+        settings.userPrompt === DEFAULT_USER_PROMPT ? LEGACY_V2_USER_PROMPT : settings.userPrompt,
         activeGlossary
       ].join('::')
     );
