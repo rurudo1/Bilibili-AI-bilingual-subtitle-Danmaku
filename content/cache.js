@@ -58,6 +58,15 @@
     );
   }
 
+  function idbDelete(storeName, key) {
+    return openDb().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve(true);
+      tx.onabort = () => reject(tx.error);
+    }));
+  }
+
   function idbDeleteByVideoKey(storeName, videoKey) {
     return openDb().then(
       (db) =>
@@ -127,6 +136,9 @@
     putTransSlice(record) {
       return idbPut(STORE_TRANS, Object.assign({ updatedAt: Date.now() }, record)).catch(() => false);
     },
+    deleteTransSlice(key) {
+      return idbDelete(STORE_TRANS, key).catch(() => false);
+    },
     getDanmakuSlice(key) {
       return idbGet(STORE_DANMAKU, key).catch(() => null);
     },
@@ -140,9 +152,8 @@
       return a + t + d;
     },
     async clearVideoTranslationCache(videoKey) {
-      const t = await idbDeleteByVideoKey(STORE_TRANS, videoKey).catch(() => 0);
-      const d = await idbDeleteByVideoKey(STORE_DANMAKU, videoKey).catch(() => 0);
-      return t + d;
+      // A subtitle retranslation must not evict independent danmaku results.
+      return idbDeleteByVideoKey(STORE_TRANS, videoKey).catch(() => 0);
     },
     async clearAll() {
       await idbClearStore(STORE_ASR).catch(() => {});

@@ -444,7 +444,7 @@
     async extractSliceWavBase64(sliceSpec, overlapSeconds = 2.5) {
       await this.initialize();
 
-      const overlap = Math.max(0, Math.min(8, Number(overlapSeconds) || 2.5));
+      const overlap = Math.max(0, Math.min(8, Number(overlapSeconds ?? 2.5)));
       const padStart = Math.max(0, sliceSpec.nomStart - (sliceSpec.index === 0 ? 0 : overlap));
       const padEnd = Math.min(
         this.totalDuration,

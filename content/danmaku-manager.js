@@ -656,9 +656,10 @@
           ? globalScope.BiliQwenConfig.getDanmakuStaticDictForLang(settings, targetLang)
           : settings.danmakuStaticDictText;
 
-      // Bucket by 2-second windows for smoother selection
-      const bucketSizeSec = 2;
-      const maxPerBucket = Math.max(1, Math.round(maxPerSec * bucketSizeSec));
+      // Carry fractional allowances between buckets. Rounding every 2 s
+      // independently turns 0.8/s into 1/s and 0.2/s into 0.5/s.
+      const bucketSizeSec = Math.max(2, Math.ceil(1 / maxPerSec));
+      const allowance = bucketSizeSec * maxPerSec;
       const buckets = new Map();
       const highLikeList = [];
       const highLikeStaticEvents = [];
@@ -728,8 +729,9 @@
         }
       }
 
-      // Phase B: Select top normal danmakus per 2s bucket (prioritizing high likes, then weight, then readable length)
+      // Phase B: Select top normal danmakus per bucket (prioritizing high likes, then weight, then readable length)
       for (const [bKey, list] of buckets.entries()) {
+        const maxPerBucket = Math.floor((bKey + 1) * allowance) - Math.floor(bKey * allowance);
         list.sort((a, b) => {
           const likeA = Number(a.likes) || 0;
           const likeB = Number(b.likes) || 0;
