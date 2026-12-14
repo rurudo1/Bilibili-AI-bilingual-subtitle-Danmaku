@@ -14,8 +14,11 @@ import {
   getEffectiveDanmakuTranslateConfig,
   mergeSettings
 } from '../shared/config-esm.js';
+import { credentialOrigins } from '../shared/settings-patch.js';
 
 let settings = mergeSettings({});
+let formBaseline;
+let boundOrigins;
 let toastTimer = null;
 let editingDmDictLang = 'ko';
 let dmDictDirty = false;
@@ -127,7 +130,7 @@ function syncConditionalVisibility() {
 function fillFormFromSettings() {
   $('dashscopeApiKey').value = settings.dashscopeApiKey || '';
   $('dashscopeRegion').value = settings.dashscopeRegion || 'cn';
-  $('dashscopeCustomBaseUrl').value = settings.dashscopeCustomBaseUrl || 'https://dashscope.aliyuncs.com';
+  $('dashscopeCustomBaseUrl').value = settings.dashscopeCustomBaseUrl ?? DEFAULT_SETTINGS.dashscopeCustomBaseUrl;
   $('asrModel').value = settings.asrModel || 'qwen-audio-3.1-asr-flash-filetrans';
   $('asrLanguage').value = settings.asrLanguage || 'zh';
   $('asrEnableWords').checked = settings.asrEnableWords !== false;
@@ -218,15 +221,28 @@ function syncCurrentDmDictToMemory() {
   settings.danmakuStaticDictByLang[editingDmDictLang] = $('danmakuStaticDictText').value;
 }
 
+function syncCredentialOrigins() {
+  const next = credentialOrigins({
+    dashscopeRegion: $('dashscopeRegion').value,
+    dashscopeCustomBaseUrl: $('dashscopeCustomBaseUrl').value.trim(),
+    translatePreset: $('translatePreset').value,
+    translateBaseUrl: $('translateBaseUrl').value.trim(),
+    danmakuCustomBaseUrl: $('danmakuCustomBaseUrl').value.trim()
+  });
+  for (const key of Object.keys(next)) {
+    if (next[key] !== boundOrigins[key]) $(key).value = '';
+  }
+  const reuse = $('translateReuseDashscopeKey');
+  const sameOrigin = next.dashscopeApiKey && next.dashscopeApiKey === next.translateApiKey;
+  if (!sameOrigin) reuse.checked = false;
+  reuse.disabled = !sameOrigin;
+  boundOrigins = next;
+}
+
 function collectSettingsFromForm() {
+  syncCredentialOrigins();
   syncCurrentDmDictToMemory();
   const targetLang = $('targetLanguage').value || 'ko';
-  const dictMap = Object.assign({}, settings.danmakuStaticDictByLang);
-  const activeDictText =
-    typeof dictMap[targetLang] === 'string' && dictMap[targetLang].trim()
-      ? dictMap[targetLang]
-      : getDefaultDanmakuStaticText(targetLang);
-
   return mergeSettings({
     ...settings,
     dashscopeApiKey: $('dashscopeApiKey').value.trim(),
@@ -257,8 +273,6 @@ function collectSettingsFromForm() {
     danmakuCustomBaseUrl: $('danmakuCustomBaseUrl').value.trim(),
     danmakuCustomApiKey: $('danmakuCustomApiKey').value.trim(),
     danmakuCustomModel: $('danmakuCustomModel').value.trim(),
-    danmakuStaticDictText: activeDictText,
-    danmakuStaticDictByLang: dictMap,
     danmakuSystemPrompt: $('danmakuSystemPrompt').value,
     danmakuUserPrompt: $('danmakuUserPrompt').value,
 
@@ -299,6 +313,23 @@ function collectSettingsFromForm() {
   });
 }
 
+// Compare against the values rendered by this page, not a newer storage
+// snapshot. A popup or player may have changed other settings in the meantime.
+function changedFields(form) {
+  const patch = {};
+  for (const [key, value] of Object.entries(form)) {
+    if (key === 'danmakuStaticDictText') continue; // Derived from the language map.
+    if (key === 'danmakuStaticDictByLang') {
+      const edits = Object.entries(value).filter(([lang, text]) =>
+        (formBaseline[key][lang] ?? getDefaultDanmakuStaticText(lang)) !== text);
+      if (edits.length) patch[key] = Object.fromEntries(edits);
+    } else if (JSON.stringify(value) !== JSON.stringify(formBaseline[key])) {
+      patch[key] = value;
+    }
+  }
+  return patch;
+}
+
 async function saveAllSettings(customSuccessMsg) {
   // These controls live in separate tabs, outside a native form. Show the
   // offending panel before asking Chrome to display its validation message.
@@ -327,15 +358,18 @@ async function saveAllSettings(customSuccessMsg) {
     }
   }
 
-  settings = collectSettingsFromForm();
-  const resp = await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
+  const form = structuredClone(collectSettingsFromForm());
+  const resp = await chrome.runtime.sendMessage({
+    type: 'SAVE_SETTINGS', patch: changedFields(form), origins: credentialOrigins(form)
+  });
   if (resp && resp.ok) {
+    formBaseline = form;
     setDmDictDirty(false, '✓ 已保存并生效');
     showToast(customSuccessMsg || '✓ 设置已保存并即时生效');
     refreshBillingStats();
     return true;
   } else {
-    showToast('保存失败', true);
+    showToast(resp?.error || '保存失败', true);
     return false;
   }
 }
@@ -603,11 +637,18 @@ function bindEvents() {
   });
 
   // Conditional field visibility
-  $('dashscopeRegion').addEventListener('change', syncConditionalVisibility);
-  $('translateReuseDashscopeKey').addEventListener('change', syncConditionalVisibility);
+  function onEndpointChange() {
+    syncCredentialOrigins();
+    syncConditionalVisibility();
+  }
+  $('dashscopeRegion').addEventListener('change', onEndpointChange);
+  for (const id of ['dashscopeCustomBaseUrl', 'translateBaseUrl', 'danmakuCustomBaseUrl']) {
+    $(id).addEventListener('input', onEndpointChange);
+    $(id).addEventListener('change', onEndpointChange);
+  }
+  $('translateReuseDashscopeKey').addEventListener('change', onEndpointChange);
   $('targetLanguage').addEventListener('change', syncConditionalVisibility);
   $('translateModel').addEventListener('input', syncConditionalVisibility);
-  $('translateBaseUrl').addEventListener('input', updateDanmakuEffectiveHint);
   $('translateReasoningEffort').addEventListener('change', syncConditionalVisibility);
   $('batchSize').addEventListener('input', syncConditionalVisibility);
   $('allowAsrFallback').addEventListener('change', syncConditionalVisibility);
@@ -620,19 +661,18 @@ function bindEvents() {
     syncConditionalVisibility();
   });
   $('danmakuCustomModel').addEventListener('input', updateDanmakuEffectiveHint);
-  $('danmakuCustomBaseUrl').addEventListener('input', updateDanmakuEffectiveHint);
 
   // Preset switch auto-fills baseUrl, model, reuseKey & reasoningEffort
   $('translatePreset').addEventListener('change', () => {
     const preset = TRANSLATE_PRESETS[$('translatePreset').value];
     if (!preset) return;
-    if (preset.baseUrl) $('translateBaseUrl').value = preset.baseUrl;
+    $('translateBaseUrl').value = preset.baseUrl;
     if (preset.defaultModel) $('translateModel').value = preset.defaultModel;
     $('translateReuseDashscopeKey').checked = Boolean(preset.reuseDashscopeKey);
     if (typeof preset.defaultReasoningEffort === 'string') {
       $('translateReasoningEffort').value = preset.defaultReasoningEffort;
     }
-    syncConditionalVisibility();
+    onEndpointChange();
   });
 
   // Reset prompts
@@ -970,13 +1010,15 @@ function bindEvents() {
 
 async function init() {
   populateStaticOptions();
-  bindEvents();
 
   const resp = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
   if (resp && resp.ok && resp.settings) {
     settings = mergeSettings(resp.settings);
   }
   fillFormFromSettings();
+  boundOrigins = credentialOrigins(settings);
+  formBaseline = structuredClone(collectSettingsFromForm());
+  bindEvents();
   refreshBillingStats();
 }
 
