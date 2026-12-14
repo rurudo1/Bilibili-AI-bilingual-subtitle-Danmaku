@@ -35,8 +35,8 @@ function populateLanguages() {
 }
 
 async function savePatch(patch) {
-  settings = mergeSettings(Object.assign({}, settings, patch));
-  await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
+  const resp = await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', patch });
+  if (resp?.ok) settings = mergeSettings(resp.settings);
 }
 
 function updateToggleBtn() {
