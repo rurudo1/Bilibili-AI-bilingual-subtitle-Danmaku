@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SETTINGS,
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_USER_PROMPT,
   DEFAULT_DANMAKU_SYSTEM_PROMPT,
@@ -7,7 +8,7 @@ import {
   getEffectiveDanmakuTranslateConfig,
   getTargetLanguagePromptName
 } from '../shared/config-esm.js';
-import { recordLlmUsage, getMonthlyUsage } from './usage-tracker.js';
+import { recordLlmUsage, reserveLlmBudget } from './usage-tracker.js';
 
 function matchScope(entryScope, videoMeta) {
   const s = (entryScope || '').trim();
@@ -160,23 +161,25 @@ function extractTranslationMap(rawContent, expectedCount) {
     return map;
   }
 
-  throw new Error(`无法解析翻译模型返回的 JSON 内容: ${cleaned.slice(0, 260)}`);
+  const error = new Error(`无法解析翻译模型返回的 JSON 内容: ${cleaned.slice(0, 260)}`);
+  error.canSplit = true;
+  throw error;
 }
 
-function resolveEffectiveReasoningEffort(modelName, configuredEffort, usageKind) {
+function resolveEffectiveReasoningEffort(modelName, configuredEffort, usageKind, disableSubtitleThinking) {
   const lower = String(modelName || '').toLowerCase();
   const effort = String(configuredEffort || '').trim().toLowerCase();
-  // Models that support near-off `minimal` thinking: use `minimal` for danmaku unless user explicitly chose medium/high
+  // Respect explicit subtitle reasoning settings. Use minimal when the model supports it.
   const supportsMinimal =
     /gemini-3\.6-flash|gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-3-flash/.test(lower);
-  if (usageKind === 'danmaku' && supportsMinimal && (!effort || effort === 'low')) {
+  const minimize = usageKind === 'danmaku' ? !effort || effort === 'low' : disableSubtitleThinking && !effort;
+  if (supportsMinimal && minimize) {
     return 'minimal';
   }
   return effort;
 }
 
-function resolveDanmakuNoThinkMode(baseUrl, modelName, usageKind) {
-  if (usageKind !== 'danmaku') return null;
+function resolveNoThinkMode(baseUrl, modelName, usageKind) {
   const url = String(baseUrl || '').toLowerCase();
   const model = String(modelName || '').toLowerCase();
   if (!model) return null;
@@ -187,7 +190,10 @@ function resolveDanmakuNoThinkMode(baseUrl, modelName, usageKind) {
     if (model.includes('qwen-mt') || model.includes('deepseek-r1') || model.includes('qwq')) {
       return null;
     }
-    return 'dashscope_enable_thinking_false';
+    if (usageKind === 'danmaku' || /qwen(?:[34]|[-.](?:plus|flash|max|turbo))|deepseek-v[34]/.test(model)) {
+      return 'dashscope_enable_thinking_false';
+    }
+    return null;
   }
 
   // Official DeepSeek API / compatible relays for DeepSeek V3.1+ / V4 / V4.1 hybrid models
@@ -223,84 +229,32 @@ function createTimedSignal(parentSignal, timeoutMs) {
   };
 }
 
-function sleepWithSignal(ms, signal) {
+function sleepWithSignal(ms, signal, stopSignal) {
   return new Promise((resolve, reject) => {
-    if (signal && signal.aborted) {
+    if (signal?.aborted || stopSignal?.aborted) {
       reject(new DOMException('任务已取消', 'AbortError'));
       return;
     }
+    function cleanup() {
+      signal?.removeEventListener('abort', onAbort);
+      stopSignal?.removeEventListener('abort', onAbort);
+    }
     const timer = setTimeout(() => {
-      if (signal) signal.removeEventListener('abort', onAbort);
+      cleanup();
       resolve();
     }, ms);
     function onAbort() {
       clearTimeout(timer);
+      cleanup();
       reject(new DOMException('任务已取消', 'AbortError'));
     }
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+    stopSignal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
-async function callChatCompletions(
-  messages,
-  settings,
-  signal,
-  {
-    useJsonMode = true,
-    useReasoningEffort = true,
-    useDisableThinking = true,
-    modelOverride = '',
-    usageKind = 'subtitle',
-    skipBudgetCheck = false,
-    returnMeta = false,
-    rateLimitRetries = 0
-  } = {}
-) {
-  const cfg =
-    usageKind === 'danmaku'
-      ? getEffectiveDanmakuTranslateConfig(settings)
-      : getEffectiveTranslateConfig(settings, modelOverride);
-  if (!cfg.baseUrl) {
-    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译 API 地址（Base URL）。' : '尚未配置翻译 API 地址（Base URL）。');
-  }
-  if (!cfg.apiKey) {
-    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译 API Key（或百炼 API Key）。' : '尚未配置翻译 API Key（或百炼 API Key）。');
-  }
-  if (!cfg.model) {
-    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译模型名称。' : '尚未配置翻译模型名称。');
-  }
-
-  // Monthly budget circuit-breaker: prevent accidental overspending!
-  if (!skipBudgetCheck && settings && settings.enforceBudgetLimit !== false) {
-    const budget = Math.max(0.1, Number(settings.monthlyBudgetUsd) || 10);
-    const monthly = await getMonthlyUsage(undefined, settings);
-    if (monthly && Number(monthly.totalUsd) >= budget) {
-      throw new Error(
-        `已达到本月预算上限 ($${Number(monthly.totalUsd).toFixed(2)} / $${budget.toFixed(2)})，已自动熔断暂停翻译请求（可在「设置→本月账单统计」调整预算或关闭熔断）`
-      );
-    }
-  }
-
-  const effectiveEffort = resolveEffectiveReasoningEffort(cfg.model, cfg.reasoningEffort, usageKind);
-  const noThinkMode = useDisableThinking ? resolveDanmakuNoThinkMode(cfg.baseUrl, cfg.model, usageKind) : null;
-  const body = {
-    model: cfg.model,
-    messages,
-    temperature: cfg.temperature
-  };
-  if (useJsonMode) {
-    body.response_format = { type: 'json_object' };
-  }
-  if (useReasoningEffort && effectiveEffort && !noThinkMode) {
-    body.reasoning_effort = effectiveEffort;
-  }
-  if (noThinkMode === 'dashscope_enable_thinking_false') {
-    body.enable_thinking = false;
-  } else if (noThinkMode === 'thinking_disabled_obj') {
-    body.thinking = { type: 'disabled' };
-  }
-
-  // Per-request timeout guard (45s for danmaku, 90s for subtitles) so a hung API call never stalls a slice forever
+async function performChatRequest(cfg, body, usageKind, settings, signal) {
+  const { messages } = body;
   const timeoutMs = usageKind === 'danmaku' ? 45000 : 90000;
   const timed = createTimedSignal(signal, timeoutMs);
   let res;
@@ -331,61 +285,7 @@ async function callChatCompletions(
     json = null;
   }
 
-  if (!res.ok) {
-    const errDetail = (json && json.error && json.error.message) || (json && json.message) || text;
-    // Handle transient 429 rate-limit / QPS burst gently with backoff instead of failing immediately
-    if (res.status === 429 && rateLimitRetries < 2) {
-      const waitMs = (rateLimitRetries + 1) * 2500 + Math.floor(Math.random() * 800);
-      await sleepWithSignal(waitMs, signal);
-      return callChatCompletions(messages, settings, signal, {
-        useJsonMode,
-        useReasoningEffort,
-        useDisableThinking,
-        modelOverride,
-        usageKind,
-        skipBudgetCheck,
-        returnMeta,
-        rateLimitRetries: rateLimitRetries + 1
-      });
-    }
-    // Some models/endpoints reject enable_thinking or thinking:{type:"disabled"}
-    if (noThinkMode && res.status === 400 && /enable_thinking|thinking/i.test(errDetail)) {
-      return callChatCompletions(messages, settings, signal, {
-        useJsonMode,
-        useReasoningEffort,
-        useDisableThinking: false,
-        modelOverride,
-        usageKind,
-        skipBudgetCheck,
-        returnMeta
-      });
-    }
-    // Some providers reject reasoning_effort on non-reasoning models
-    if (useReasoningEffort && effectiveEffort && res.status === 400 && /reasoning_effort/i.test(errDetail)) {
-      return callChatCompletions(messages, settings, signal, {
-        useJsonMode,
-        useReasoningEffort: false,
-        useDisableThinking,
-        modelOverride,
-        usageKind,
-        skipBudgetCheck,
-        returnMeta
-      });
-    }
-    // Some OpenAI-compatible providers or models reject response_format: json_object
-    if (useJsonMode && res.status === 400 && /response_format|json_object/i.test(errDetail)) {
-      return callChatCompletions(messages, settings, signal, {
-        useJsonMode: false,
-        useReasoningEffort,
-        useDisableThinking,
-        modelOverride,
-        usageKind,
-        skipBudgetCheck,
-        returnMeta
-      });
-    }
-    throw new Error(`翻译接口报错 (${res.status}): ${String(errDetail).slice(0, 300)}`);
-  }
+  if (!res.ok) return { res, text, json };
 
   const content =
     json &&
@@ -412,6 +312,146 @@ async function callChatCompletions(
     console.warn('[BiliQwen] 记录翻译用量失败:', usageErr);
   }
 
+  return { res, text, json, content, usagePayload };
+}
+
+// Remember rejected optional parameters for this worker lifetime only.
+const unsupportedOptions = new Map();
+
+function outputLimitField(cfg, unsupported) {
+  let host;
+  try { host = new URL(cfg.baseUrl).hostname; } catch { return null; }
+  let fields;
+  if (host === 'api.openai.com' || (/^dashscope[^.]*\.aliyuncs\.com$/.test(host) && /^qwen/i.test(cfg.model))) {
+    fields = ['max_completion_tokens', 'max_tokens'];
+  } else if (host === 'api.deepseek.com' || host === 'generativelanguage.googleapis.com') {
+    fields = ['max_tokens', 'max_completion_tokens'];
+  }
+  return fields?.find(field => !unsupported.has(field));
+}
+
+async function callChatCompletions(
+  messages,
+  settings,
+  signal,
+  {
+    useJsonMode = true,
+    useReasoningEffort = true,
+    useDisableThinking = true,
+    modelOverride = '',
+    usageKind = 'subtitle',
+    returnMeta = false,
+    rateLimitRetries = 0,
+    stopSignal
+  } = {}
+) {
+  if (signal?.aborted || stopSignal?.aborted) throw new DOMException('任务已取消', 'AbortError');
+  const cfg =
+    usageKind === 'danmaku'
+      ? getEffectiveDanmakuTranslateConfig(settings)
+      : getEffectiveTranslateConfig(settings, modelOverride);
+  if (!cfg.baseUrl) {
+    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译 API 地址（Base URL）。' : '尚未配置翻译 API 地址（Base URL）。');
+  }
+  if (!cfg.apiKey) {
+    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译 API Key（或百炼 API Key）。' : '尚未配置翻译 API Key（或百炼 API Key）。');
+  }
+  if (!cfg.model) {
+    throw new Error(usageKind === 'danmaku' ? '尚未配置弹幕翻译模型名称。' : '尚未配置翻译模型名称。');
+  }
+
+  const disableSubtitleThinking = settings.subtitleDisableThinking !== false;
+  const effectiveEffort = resolveEffectiveReasoningEffort(cfg.model, cfg.reasoningEffort, usageKind, disableSubtitleThinking);
+  const tryNoThinking = usageKind === 'danmaku' || (disableSubtitleThinking && !effectiveEffort);
+  const endpointKey = `${cfg.baseUrl}\n${cfg.model}`;
+  if (!unsupportedOptions.has(endpointKey)) unsupportedOptions.set(endpointKey, new Set());
+  const unsupported = unsupportedOptions.get(endpointKey);
+  const noThinkMode = useDisableThinking && tryNoThinking && !unsupported.has('thinking')
+    ? resolveNoThinkMode(cfg.baseUrl, cfg.model, usageKind) : null;
+  const body = {
+    model: cfg.model,
+    messages,
+    temperature: cfg.temperature
+  };
+  if (useJsonMode && !unsupported.has('response_format')) {
+    body.response_format = { type: 'json_object' };
+  }
+  if (useReasoningEffort && effectiveEffort && !noThinkMode && !unsupported.has(`effort:${effectiveEffort}`)) {
+    body.reasoning_effort = effectiveEffort;
+  }
+  if (noThinkMode === 'dashscope_enable_thinking_false') {
+    body.enable_thinking = false;
+  } else if (noThinkMode === 'thinking_disabled_obj') {
+    body.thinking = { type: 'disabled' };
+  }
+
+  // Bound likely output size, including JSON and room for reasoning, on the built-in APIs.
+  // Unknown proxies keep their own output parameters and use estimated reservations.
+  const limitField = outputLimitField(cfg, unsupported);
+  if (limitField) {
+    const allowReasoning = body.reasoning_effort || /^(?:o[134]|gpt-[5-9]|gemini-|deepseek-reasoner)/i.test(cfg.model);
+    const requestedLimit = 256 + 2 * (messages[1]?.content?.length || 0);
+    body[limitField] = Math.min(8192, Math.max(allowReasoning ? 4096 : 1024, requestedLimit));
+  }
+
+  const release = await reserveLlmBudget({
+    settings, model: cfg.model, messages, maxOutputTokens: body.max_completion_tokens ?? body.max_tokens
+  });
+  let response;
+  try {
+    if (signal?.aborted || stopSignal?.aborted) throw new DOMException('任务已取消', 'AbortError');
+    response = await performChatRequest(cfg, body, usageKind, settings, signal);
+  } finally {
+    // Release only after accounting for success, or before any retry/backoff on error.
+    release();
+  }
+  const { res, text, json, content, usagePayload } = response;
+  if (!res.ok) {
+    const errDetail = (json && json.error && json.error.message) || (json && json.message) || text;
+    // Handle transient 429 rate-limit / QPS burst gently with backoff instead of failing immediately
+    const code = json?.error?.code || json?.code || '';
+    const exhausted = /insufficient_quota|quota_exhausted|insufficient[_ ]balance|billing_hard_limit/i.test(`${code} ${errDetail}`);
+    const options = {
+      useJsonMode, useReasoningEffort, useDisableThinking, modelOverride, usageKind,
+      returnMeta, rateLimitRetries, stopSignal
+    };
+    if (res.status === 429 && !exhausted && rateLimitRetries < 2) {
+      const waitMs = (rateLimitRetries + 1) * 2500 + Math.floor(Math.random() * 800);
+      await sleepWithSignal(waitMs, signal, stopSignal);
+      return callChatCompletions(messages, settings, signal, {
+        ...options,
+        rateLimitRetries: rateLimitRetries + 1
+      });
+    }
+    const rejectedOption = res.status === 400 || res.status === 422;
+    // Retry with the alternate output field only on explicit incompatibility.
+    // Do not remove limits on range errors (e.g. an overlong prompt).
+    const hint = `${code} ${json?.error?.param || ''} ${errDetail}`.toLowerCase();
+    if (rejectedOption && limitField && hint.includes(limitField) &&
+        /unsupported|not[_ ]supported|does not support|unrecognized|unknown|extra_forbidden|not permitted|unexpected|不支持/.test(hint)) {
+      unsupported.add(limitField);
+      return callChatCompletions(messages, settings, signal, options);
+    }
+    // Some models/endpoints reject enable_thinking or thinking:{type:"disabled"}
+    if (noThinkMode && rejectedOption && /thinking/i.test(hint)) {
+      unsupported.add('thinking');
+      return callChatCompletions(messages, settings, signal, { ...options, useDisableThinking: false });
+    }
+    // Some providers reject reasoning_effort on non-reasoning models
+    if (body.reasoning_effort && rejectedOption && /reasoning_effort/i.test(hint)) {
+      unsupported.add(`effort:${effectiveEffort}`);
+      return callChatCompletions(messages, settings, signal, { ...options, useReasoningEffort: false });
+    }
+    // Some OpenAI-compatible providers or models reject response_format: json_object
+    if (body.response_format && rejectedOption && /response_format|json_object/i.test(hint)) {
+      unsupported.add('response_format');
+      return callChatCompletions(messages, settings, signal, { ...options, useJsonMode: false });
+    }
+    const error = new Error(`翻译接口报错 (${res.status}): ${String(errDetail).slice(0, 300)}`);
+    error.canSplit = rejectedOption && /DataInspectionFailed|content_filter|context_length_exceeded/i.test(`${code} ${errDetail}`);
+    throw error;
+  }
+
   if (typeof content !== 'string' || !content.trim()) {
     throw new Error(`翻译接口返回空内容: ${text.slice(0, 260)}`);
   }
@@ -421,9 +461,7 @@ async function callChatCompletions(
         ? '已关闭(enable_thinking=false)'
         : noThinkMode === 'thinking_disabled_obj'
           ? '已关闭(thinking=disabled)'
-          : useReasoningEffort
-            ? effectiveEffort
-            : '';
+          : body.reasoning_effort || '';
     return {
       content,
       model: cfg.model,
@@ -435,7 +473,7 @@ async function callChatCompletions(
   return content;
 }
 
-async function translateSingleBatch(batchCues, contextItems, videoMeta, settings, signal) {
+async function translateSingleBatch(batchCues, contextItems, videoMeta, settings, signal, stopSignal) {
   const targetLang = getTargetLanguagePromptName(settings);
   const matchedGlossary = selectGlossaryForBatch(
     settings.glossary,
@@ -469,7 +507,7 @@ async function translateSingleBatch(batchCues, contextItems, videoMeta, settings
     ],
     settings,
     signal,
-    { useJsonMode: true }
+    { useJsonMode: true, stopSignal }
   );
 
   const transMap = extractTranslationMap(rawContent, batchCues.length);
@@ -480,14 +518,14 @@ async function translateSingleBatch(batchCues, contextItems, videoMeta, settings
     if (!transMap.has(i)) missingIndices.push(i);
   }
 
-  // Retry once ONLY if >=2 lines (or >=10% of batch) are missing, avoiding extra paid calls for 1 stray filler line
+  // Only retry if at least two lines and at least 8% of the batch are missing.
   if (
     missingIndices.length >= 2 &&
     missingIndices.length < batchCues.length &&
     missingIndices.length / batchCues.length >= 0.08
   ) {
-    const retryPayload = missingIndices.map((idx) => ({
-      id: idx,
+    const retryPayload = missingIndices.map((idx, id) => ({
+      id,
       text: batchCues[idx].text
     }));
     const retryVars = Object.assign({}, vars, {
@@ -501,15 +539,16 @@ async function translateSingleBatch(batchCues, contextItems, videoMeta, settings
         ],
         settings,
         signal,
-        { useJsonMode: true }
+        { useJsonMode: true, stopSignal }
       );
       const retryMap = extractTranslationMap(retryRaw, retryPayload.length);
       for (let j = 0; j < missingIndices.length; j++) {
         const origId = missingIndices[j];
-        const found = retryMap.get(origId) || retryMap.get(j);
+        const found = retryMap.get(j);
         if (found) transMap.set(origId, found);
       }
-    } catch {
+    } catch (error) {
+      if (error?.name === 'AbortError' || /预算上限/.test(error?.message)) throw error;
       // Keep partial results and fall back to original text for missing lines
     }
   }
@@ -522,60 +561,70 @@ async function translateSingleBatch(batchCues, contextItems, videoMeta, settings
   }));
 }
 
-export async function translateSliceCues({ cues, initialContext, videoMeta, settings, signal }) {
+// Checkpoints are scoped by the caller to the source and translation settings.
+// Validate each entry again in case the source track or batch boundaries changed.
+function validCheckpoint(saved, items) {
+  return Array.isArray(saved) && saved.length === items.length && items.every((cue, index) => {
+    const entry = saved[index];
+    return entry && entry.start === cue.start && entry.end === cue.end && entry.text === cue.text &&
+      typeof entry.trans === 'string' && entry.trans.trim().length > 0;
+  });
+}
+
+export async function translateSliceCues({
+  cues, initialContext, videoMeta, settings, signal,
+  completedBatches = [], onBatchComplete
+}) {
   if (!Array.isArray(cues) || cues.length === 0) return [];
 
-  const batchSize = Math.max(1, Math.min(80, Number(settings.batchSize) || 20));
-  const ctxCount = Math.max(0, Math.min(20, Number(settings.contextLines) || 4));
-  const concurrency = Math.max(1, Math.min(5, Number(settings.translateConcurrency) || 2));
-
-  const batches = [];
-  for (let i = 0; i < cues.length; i += batchSize) {
-    batches.push({
-      batchIndex: batches.length,
-      startIdx: i,
-      items: cues.slice(i, i + batchSize)
-    });
-  }
-
-  const results = new Array(batches.length);
-
-  if (concurrency === 1) {
-    // Sequential mode: pass exact translated tail as rolling context
-    let rollingCtx = Array.isArray(initialContext) ? initialContext.slice(-ctxCount) : [];
-    for (let i = 0; i < batches.length; i++) {
-      const translated = await translateSingleBatch(
-        batches[i].items,
-        rollingCtx,
-        videoMeta,
-        settings,
-        signal
-      );
-      results[i] = translated;
-      rollingCtx = ctxCount > 0 ? translated.slice(-ctxCount) : [];
-    }
-  } else {
-    // Concurrent worker pool: batch 0 gets prior slice's translated context; later batches get preceding original cues
-    let cursor = 0;
-    const workers = Array.from({ length: Math.min(concurrency, batches.length) }, async () => {
-      while (true) {
-        const idx = cursor++;
-        if (idx >= batches.length) break;
-        const batch = batches[idx];
-        let ctx = [];
+  const batchSize = Math.max(1, Math.min(80, Math.trunc(Number(settings.batchSize)) || DEFAULT_SETTINGS.batchSize));
+  const ctxCount = Math.max(0, Math.min(20, Math.trunc(Number(settings.contextLines ?? DEFAULT_SETTINGS.contextLines)) || 0));
+  const concurrency = Math.max(1, Math.min(5, Math.trunc(Number(settings.translateConcurrency)) || DEFAULT_SETTINGS.translateConcurrency));
+  const count = Math.ceil(cues.length / batchSize);
+  const results = new Array(count);
+  // Stop new requests (including retries) on the first failure. Already submitted
+  // requests can still succeed, so wait for them and preserve their checkpoints.
+  const stop = new AbortController();
+  let failure;
+  let cursor = 0;
+  async function worker() {
+    try {
+      while (!stop.signal.aborted && cursor < count) {
+        if (signal?.aborted) throw new DOMException('任务已取消', 'AbortError');
+        const index = cursor++;
+        const start = index * batchSize;
+        const items = cues.slice(start, start + batchSize);
+        const saved = completedBatches?.[index];
+        if (validCheckpoint(saved, items)) {
+          results[index] = saved;
+          continue;
+        }
+        let context = [];
         if (ctxCount > 0) {
-          if (idx === 0) {
-            ctx = Array.isArray(initialContext) ? initialContext.slice(-ctxCount) : [];
+          if (index === 0) {
+            if (Array.isArray(initialContext)) context = initialContext.slice(-ctxCount);
+          } else if (concurrency === 1) {
+            context = results[index - 1].slice(-ctxCount);
           } else {
-            ctx = cues.slice(Math.max(0, batch.startIdx - ctxCount), batch.startIdx);
+            context = cues.slice(Math.max(0, start - ctxCount), start);
           }
         }
-        results[idx] = await translateSingleBatch(batch.items, ctx, videoMeta, settings, signal);
+        const translated = await translateSingleBatch(items, context, videoMeta, settings, signal, stop.signal);
+        if (signal?.aborted) throw new DOMException('任务已取消', 'AbortError');
+        results[index] = translated;
+        if (onBatchComplete) await onBatchComplete(index, translated);
       }
-    });
-    await Promise.all(workers);
+    } catch (error) {
+      if (!stop.signal.aborted) {
+        failure = error;
+        stop.abort();
+      }
+    }
   }
 
+  await Promise.all(Array.from({ length: Math.min(concurrency, count) }, worker));
+  if (stop.signal.aborted) throw failure;
+  if (signal?.aborted) throw new DOMException('任务已取消', 'AbortError');
   return results.flat();
 }
 
@@ -633,11 +682,8 @@ async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, se
     transMap = extractTranslationMap(rawContent, items.length);
   } catch (err) {
     if (err && err.name === 'AbortError') throw err;
-    const msg = (err && err.message) || '';
-    const isFatalAuthOrBudget = /预算上限|尚未配置|\(401\)|\(403\)|\(404\)/.test(msg);
-    // Auto-bisect rescue: if a batch fails due to JSON truncation, content filter (e.g. DashScope DataInspectionFailed
-    // triggered by 1 edgy danmaku), or transient parse error, split into 2 halves so the clean half still succeeds!
-    if (allowSplit && !isFatalAuthOrBudget && items.length >= 12) {
+    // Splitting cannot fix transport errors, rate limits or timeouts.
+    if (allowSplit && err?.canSplit && items.length >= 12) {
       const mid = Math.ceil(items.length / 2);
       const leftItems = items.slice(0, mid);
       const rightItems = items.slice(mid);
@@ -647,13 +693,13 @@ async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, se
       try {
         rescued.push(...(await translateDanmakuSingleBatch(leftItems, subtitleContext, videoMeta, settings, signal, false)));
       } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
+        if (!e?.canSplit) throw e;
         leftErr = e;
       }
       try {
         rescued.push(...(await translateDanmakuSingleBatch(rightItems, subtitleContext, videoMeta, settings, signal, false)));
       } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
+        if (!e?.canSplit) throw e;
         rightErr = e;
       }
       if (rescued.length > 0) return rescued;
@@ -662,7 +708,7 @@ async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, se
     throw err;
   }
 
-  // If the fast model dropped/skipped >= 20% of items (e.g., stopped halfway through JSON), retry ONLY the missing ones once!
+  // If the fast model dropped/skipped >= 15% of items (e.g., stopped halfway through JSON), retry ONLY the missing ones once!
   const missingIndices = [];
   for (let i = 0; i < items.length; i++) {
     if (!transMap.has(i)) missingIndices.push(i);
@@ -693,10 +739,11 @@ async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, se
       const retryMap = extractTranslationMap(retryRaw, retryPayload.length);
       for (let j = 0; j < missingIndices.length; j++) {
         const origIdx = missingIndices[j];
-        const found = retryMap.get(j) || retryMap.get(origIdx);
+        const found = retryMap.get(j);
         if (found) transMap.set(origIdx, found);
       }
-    } catch {
+    } catch (error) {
+      if (error?.name === 'AbortError' || /预算上限/.test(error?.message)) throw error;
       // Keep already-translated items cleanly
     }
   }
@@ -773,12 +820,11 @@ export async function translateDanmakuSlice({ items, subtitleContext, videoMeta,
 export async function testTranslateConnection(settings) {
   const start = Date.now();
   const sample = [{ start: 0, end: 2, text: '大家好，欢迎一键三连！' }];
-  const testSettings = Object.assign({}, settings, { enforceBudgetLimit: false });
   const translated = await translateSingleBatch(
     sample,
     [],
     { title: '测试视频', desc: '' },
-    testSettings
+    settings
   );
   return {
     ok: true,
@@ -789,31 +835,29 @@ export async function testTranslateConnection(settings) {
 
 export async function testDanmakuConnection(settings) {
   const start = Date.now();
-  const testSettings = Object.assign({}, settings, { enforceBudgetLimit: false });
   const sampleItems = [{ text: '笑死，主播这波操作直接红温了', time: 12 }];
-  const targetLang = getTargetLanguagePromptName(testSettings);
+  const targetLang = getTargetLanguagePromptName(settings);
   const vars = {
-    source_lang: testSettings.asrLanguage || 'auto',
+    source_lang: settings.asrLanguage || 'auto',
     target_lang: targetLang,
     video_title: '测试视频',
     glossary: '(None)',
     subtitle_context: '[10s] 完了完了这把又寄了',
     danmaku_json: JSON.stringify([{ id: 0, t: 12, text: sampleItems[0].text }])
   };
-  const sysPrompt = renderTemplate(testSettings.danmakuSystemPrompt || DEFAULT_DANMAKU_SYSTEM_PROMPT, vars);
-  const usrPrompt = renderTemplate(testSettings.danmakuUserPrompt || DEFAULT_DANMAKU_USER_PROMPT, vars);
+  const sysPrompt = renderTemplate(settings.danmakuSystemPrompt || DEFAULT_DANMAKU_SYSTEM_PROMPT, vars);
+  const usrPrompt = renderTemplate(settings.danmakuUserPrompt || DEFAULT_DANMAKU_USER_PROMPT, vars);
 
   const meta = await callChatCompletions(
     [
       { role: 'system', content: sysPrompt },
       { role: 'user', content: usrPrompt }
     ],
-    testSettings,
+    settings,
     undefined,
     {
       useJsonMode: true,
       usageKind: 'danmaku',
-      skipBudgetCheck: true,
       returnMeta: true
     }
   );
