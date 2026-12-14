@@ -4,29 +4,16 @@ import {
   DEFAULT_USER_PROMPT,
   DEFAULT_DANMAKU_SYSTEM_PROMPT,
   DEFAULT_DANMAKU_USER_PROMPT,
+  getActiveGlossary,
   getEffectiveTranslateConfig,
   getEffectiveDanmakuTranslateConfig,
   getTargetLanguagePromptName
 } from '../shared/config-esm.js';
 import { recordLlmUsage, reserveLlmBudget } from './usage-tracker.js';
 
-function matchScope(entryScope, videoMeta) {
-  const s = (entryScope || '').trim();
-  if (!s) return true;
-  const hay = `${videoMeta.title || ''} ${videoMeta.owner || ''} ${videoMeta.desc || ''}`.toLowerCase();
-  return s
-    .split(/[,，|]/)
-    .map((k) => k.trim().toLowerCase())
-    .filter(Boolean)
-    .some((k) => hay.includes(k));
-}
-
-function selectGlossaryForBatch(glossary, videoMeta, batchTexts, onlyMatched) {
-  const valid = (glossary || []).filter(
-    (g) => g && g.enabled !== false && g.source && g.target && matchScope(g.scope, videoMeta)
-  );
-  if (!onlyMatched) return valid;
-
+function selectGlossaryForBatch(settings, videoMeta, batchTexts) {
+  const valid = getActiveGlossary(settings, videoMeta || {});
+  if (settings.onlyMatchedGlossary === false) return valid;
   const combined = batchTexts.join('\n').toLowerCase();
   return valid.filter((g) => combined.includes(String(g.source).toLowerCase()));
 }
@@ -54,6 +41,42 @@ function renderTemplate(template, vars) {
 
 function stripThinking(text) {
   return String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+// Positional output is safe only when the entire reply is positional and complete.
+// Never guess the index of an invalid row in an otherwise numbered response.
+function alignTranslations(rows, count) {
+  const result = new Map();
+  const explicit = rows.some(row => row && Object.hasOwn(row, 'id'));
+  if (rows.length > count || (!explicit && rows.length !== count)) return result;
+
+  const ids = rows.map((row, index) => {
+    if (!explicit) return index;
+    const id = row?.id;
+    return typeof id === 'string' && /^\d+$/.test(id.trim()) ? Number(id) : id;
+  });
+  const unique = new Set(ids);
+  // Correct 1..N only when every ID occurs once, including N. Partial replies
+  // containing N but no 0 cannot be reliably disambiguated.
+  const oneBased = unique.has(count) && !unique.has(0);
+  if (oneBased && (unique.size !== count || !ids.every(id => Number.isInteger(id) && id >= 1 && id <= count))) {
+    return result;
+  }
+
+  const seen = new Set();
+  rows.forEach((row, i) => {
+    if (!Number.isInteger(ids[i])) return;
+    const id = ids[i] - (oneBased ? 1 : 0);
+    if (id < 0 || id >= count) return;
+    if (seen.has(id)) {
+      result.delete(id);
+      return;
+    }
+    seen.add(id);
+    const text = typeof row === 'string' ? row : row?.text ?? row?.translation ?? row?.trans ?? row?.target;
+    if (typeof text === 'string' && text.trim()) result.set(id, text.trim());
+  });
+  return result;
 }
 
 function extractTranslationMap(rawContent, expectedCount) {
@@ -94,33 +117,14 @@ function extractTranslationMap(rawContent, expectedCount) {
               ? parsed.items
               : null;
 
-      if (list) {
-        const map = new Map();
-        for (let i = 0; i < list.length; i++) {
-          const item = list[i];
-          if (item && typeof item === 'object') {
-            const id = Number.isInteger(Number(item.id)) ? Number(item.id) : i;
-            const text = item.text ?? item.translation ?? item.trans ?? item.target ?? '';
-            if (typeof text === 'string' && text.trim()) {
-              map.set(id, text.trim());
-            }
-          } else if (typeof item === 'string' && item.trim()) {
-            map.set(i, item.trim());
-          }
-        }
-        if (map.size > 0) return map;
-      }
+      if (list) return alignTranslations(list, expectedCount);
 
-      // Handle object map like {"0": "...", "1": "..."}
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const map = new Map();
-        for (const [k, v] of Object.entries(parsed)) {
-          const numKey = Number(k);
-          if (Number.isInteger(numKey) && typeof v === 'string' && v.trim()) {
-            map.set(numKey, v.trim());
-          }
-        }
-        if (map.size > 0) return map;
+      // Handle object maps such as {"0":"...","1":"..."}.
+      if (parsed && typeof parsed === 'object') {
+        const rows = Object.entries(parsed)
+          .filter(([key]) => /^\d+$/.test(key))
+          .map(([id, text]) => ({ id, text }));
+        if (rows.length) return alignTranslations(rows, expectedCount);
       }
     } catch {
       // Try next candidate
@@ -130,35 +134,25 @@ function extractTranslationMap(rawContent, expectedCount) {
   // Recovery pass for slightly malformed or truncated JSON arrays (e.g. 1 unescaped quote or truncated end):
   // Extract every valid {"id": N, "text": "..."} pair individually instead of failing the entire batch!
   const pairRegex = /"id"\s*:\s*(\d+)\s*,\s*"(?:text|translation|trans|target)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
-  const recoveredMap = new Map();
-  let pm;
-  while ((pm = pairRegex.exec(cleaned)) !== null) {
-    const id = Number(pm[1]);
+  const recovered = [];
+  for (const pair of cleaned.matchAll(pairRegex)) {
     try {
-      const val = JSON.parse(`"${pm[2]}"`).trim();
-      if (Number.isInteger(id) && val) {
-        recoveredMap.set(id, val);
-      }
+      recovered.push({ id: pair[1], text: JSON.parse(`"${pair[2]}"`) });
     } catch {
-      const fallbackVal = pm[2].replace(/\\"/g, '"').replace(/\\n/g, ' ').trim();
-      if (Number.isInteger(id) && fallbackVal) {
-        recoveredMap.set(id, fallbackVal);
-      }
+      // Invalid string escapes are not usable translations.
     }
   }
-  if (recoveredMap.size > 0) {
-    return recoveredMap;
-  }
+  if (recovered.length) return alignTranslations(recovered, expectedCount);
 
-  // Fallback: line-by-line if exact count matches
-  const nonEmptyLines = cleaned
-    .split(/\r?\n/)
-    .map((l) => l.replace(/^\s*\d+[\.\):：\-]\s*/, '').trim())
-    .filter(Boolean);
-  if (nonEmptyLines.length === expectedCount) {
-    const map = new Map();
-    nonEmptyLines.forEach((line, i) => map.set(i, line));
-    return map;
+  // A malformed one-line JSON reply must never become the translation itself.
+  if (!/^[{\[]|^```/.test(cleaned)) {
+    const lines = cleaned.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (lines.length === expectedCount) {
+      return alignTranslations(lines.map(line => {
+        const match = line.match(/^(\d+)(?:\.(?!\d)|[):：-])\s*(.*)$/);
+        return match ? { id: match[1], text: match[2] } : line;
+      }), expectedCount);
+    }
   }
 
   const error = new Error(`无法解析翻译模型返回的 JSON 内容: ${cleaned.slice(0, 260)}`);
@@ -475,12 +469,7 @@ async function callChatCompletions(
 
 async function translateSingleBatch(batchCues, contextItems, videoMeta, settings, signal, stopSignal) {
   const targetLang = getTargetLanguagePromptName(settings);
-  const matchedGlossary = selectGlossaryForBatch(
-    settings.glossary,
-    videoMeta || {},
-    batchCues.map((c) => c.text),
-    settings.onlyMatchedGlossary !== false
-  );
+  const matchedGlossary = selectGlossaryForBatch(settings, videoMeta, batchCues.map((c) => c.text));
 
   const subtitlesPayload = batchCues.map((c, idx) => ({
     id: idx,
@@ -512,52 +501,12 @@ async function translateSingleBatch(batchCues, contextItems, videoMeta, settings
 
   const transMap = extractTranslationMap(rawContent, batchCues.length);
 
-  // Retry once for any missing ids
-  const missingIndices = [];
-  for (let i = 0; i < batchCues.length; i++) {
-    if (!transMap.has(i)) missingIndices.push(i);
-  }
-
-  // Only retry if at least two lines and at least 8% of the batch are missing.
-  if (
-    missingIndices.length >= 2 &&
-    missingIndices.length < batchCues.length &&
-    missingIndices.length / batchCues.length >= 0.08
-  ) {
-    const retryPayload = missingIndices.map((idx, id) => ({
-      id,
-      text: batchCues[idx].text
-    }));
-    const retryVars = Object.assign({}, vars, {
-      subtitles_json: JSON.stringify(retryPayload, null, 0)
-    });
-    try {
-      const retryRaw = await callChatCompletions(
-        [
-          { role: 'system', content: sysPrompt },
-          { role: 'user', content: renderTemplate(settings.userPrompt || DEFAULT_USER_PROMPT, retryVars) }
-        ],
-        settings,
-        signal,
-        { useJsonMode: true, stopSignal }
-      );
-      const retryMap = extractTranslationMap(retryRaw, retryPayload.length);
-      for (let j = 0; j < missingIndices.length; j++) {
-        const origId = missingIndices[j];
-        const found = retryMap.get(j);
-        if (found) transMap.set(origId, found);
-      }
-    } catch (error) {
-      if (error?.name === 'AbortError' || /预算上限/.test(error?.message)) throw error;
-      // Keep partial results and fall back to original text for missing lines
-    }
-  }
-
   return batchCues.map((c, idx) => ({
     start: c.start,
     end: c.end,
     text: c.text,
-    trans: transMap.get(idx) || c.text
+    trans: transMap.get(idx) || '',
+    ...(!transMap.has(idx) && { missing: true })
   }));
 }
 
@@ -567,7 +516,7 @@ function validCheckpoint(saved, items) {
   return Array.isArray(saved) && saved.length === items.length && items.every((cue, index) => {
     const entry = saved[index];
     return entry && entry.start === cue.start && entry.end === cue.end && entry.text === cue.text &&
-      typeof entry.trans === 'string' && entry.trans.trim().length > 0;
+      (entry.missing === true || (typeof entry.trans === 'string' && entry.trans.trim().length > 0));
   });
 }
 
@@ -594,8 +543,14 @@ export async function translateSliceCues({
         const index = cursor++;
         const start = index * batchSize;
         const items = cues.slice(start, start + batchSize);
-        const saved = completedBatches?.[index];
-        if (validCheckpoint(saved, items)) {
+        const prior = completedBatches?.[index];
+        let saved = validCheckpoint(prior, items) ? prior : null;
+        // The content script may have already matched a translated ASR edge
+        // against a neighbouring slice in this playback session.
+        if (!saved && items.some(c => c.trans)) {
+          saved = items.map(c => c.trans ? c : { ...c, trans: '', missing: true });
+        }
+        if (saved && !saved.some(c => c.missing)) {
           results[index] = saved;
           continue;
         }
@@ -609,7 +564,18 @@ export async function translateSliceCues({
             context = cues.slice(Math.max(0, start - ctxCount), start);
           }
         }
-        const translated = await translateSingleBatch(items, context, videoMeta, settings, signal, stop.signal);
+        const translate = batch => translateSingleBatch(batch, context, videoMeta, settings, signal, stop.signal);
+        let translated = saved || await translate(items);
+        const missing = [];
+        translated.forEach((cue, i) => { if (cue.missing) missing.push(i); });
+        // Keep the good lines even if the one targeted retry fails or is cancelled.
+        // On a manual retry, the same checkpoint lets us request just the gaps.
+        if (missing.length && (saved || missing.length < items.length)) {
+          if (!saved && onBatchComplete && !signal?.aborted) await onBatchComplete(index, translated);
+          const retry = await translate(missing.map(i => items[i]));
+          translated = translated.slice();
+          missing.forEach((i, j) => { translated[i] = retry[j]; });
+        }
         if (signal?.aborted) throw new DOMException('任务已取消', 'AbortError');
         results[index] = translated;
         if (onBatchComplete) await onBatchComplete(index, translated);
@@ -639,12 +605,7 @@ function formatSubtitleContextForDanmaku(subCues) {
 async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, settings, signal, allowSplit = true) {
   if (!Array.isArray(items) || items.length === 0) return [];
   const targetLang = getTargetLanguagePromptName(settings);
-  const matchedGlossary = selectGlossaryForBatch(
-    settings.glossary,
-    videoMeta || {},
-    items.map((d) => d.text),
-    settings.onlyMatchedGlossary !== false
-  );
+  const matchedGlossary = selectGlossaryForBatch(settings, videoMeta, items.map((c) => c.text));
 
   const payload = items.map((d, idx) => ({
     id: idx,
@@ -826,10 +787,11 @@ export async function testTranslateConnection(settings) {
     { title: '测试视频', desc: '' },
     settings
   );
+  if (translated[0]?.missing) throw new Error('翻译模型未返回匹配的字幕译文');
   return {
     ok: true,
     latencyMs: Date.now() - start,
-    sampleResult: translated[0] ? translated[0].trans : ''
+    sampleResult: translated[0].trans
   };
 }
 
@@ -863,6 +825,7 @@ export async function testDanmakuConnection(settings) {
   );
 
   const transMap = extractTranslationMap(meta.content, 1);
+  if (!transMap.has(0)) throw new Error('翻译模型未返回匹配的弹幕译文');
   const u = meta.usage || {};
   const promptTok = Number(u.prompt_tokens || u.input_tokens || u.promptTokenCount || 0);
   const totalTok = Number(u.total_tokens || u.totalTokenCount || 0);
