@@ -163,12 +163,17 @@ function extractTranslationMap(rawContent, expectedCount) {
 function resolveEffectiveReasoningEffort(modelName, configuredEffort, usageKind, disableSubtitleThinking) {
   const lower = String(modelName || '').toLowerCase();
   const effort = String(configuredEffort || '').trim().toLowerCase();
-  // Respect explicit subtitle reasoning settings. Use minimal when the model supports it.
+  // Respect explicit subtitle reasoning settings. Use minimal/low when the model supports it.
   const supportsMinimal =
     /gemini-3\.6-flash|gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-3-flash/.test(lower);
   const minimize = usageKind === 'danmaku' ? !effort || effort === 'low' : disableSubtitleThinking && !effort;
   if (supportsMinimal && minimize) {
     return 'minimal';
+  }
+  // Gemini 4 Neon/Hydrogen & 3.8 Flash default to `high` thinking if omitted; cap to `low` when thinking minimization is on.
+  const lowestIsLow = /gemini-4-(?:neon|hydrogen|carbon|argon)|gemini-3\.[78]-flash/.test(lower);
+  if (lowestIsLow && !effort && (usageKind === 'danmaku' || disableSubtitleThinking)) {
+    return 'low';
   }
   return effort;
 }

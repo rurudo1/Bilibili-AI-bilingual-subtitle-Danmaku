@@ -19,6 +19,7 @@
   let slices = [];
   let sliceStates = new Map(); // sliceIndex -> { status, error, cues }
   let inFlightSlices = new Map(); // sliceIndex -> runToken (synchronous lock BEFORE any await!)
+  const manualInFlightSlices = new Set(); // sliceIndex explicitly triggered by user click
   let sliceRunSeq = 0;
   let subtitleEpoch = 0;
   let seekTimer = null;
@@ -51,6 +52,7 @@
       if (state?.status !== 'ready' && state?.status !== 'error') sliceStates.delete(idx);
     }
     inFlightSlices.clear();
+    manualInFlightSlices.clear();
     checkpoints.clear();
     if (currentVideoKey) safeSendMessage({ type: 'CANCEL_SUBTITLE_JOBS', sessionKey: currentVideoKey });
   }
@@ -383,7 +385,7 @@
       if (!isEnabled) {
         isEnabled = true;
       }
-      ensureSliceReady(idx, { forceRetry: true });
+      ensureSliceReady(idx, { forceRetry: true, manual: true });
     },
     onDanmakuSliceClick: (idx) => {
       if (!settings.danmakuEnabled) return;
@@ -624,7 +626,7 @@
       if (!videoEl || videoEl.seeking || document.hidden) return;
       const target = findSliceIndexAtTime(videoEl.currentTime);
       for (const [idx, token] of inFlightSlices) {
-        if (idx === target) continue;
+        if (idx === target || manualInFlightSlices.has(idx)) continue;
         checkpoints.delete(token);
         inFlightSlices.delete(idx);
         if (sliceStates.get(idx)?.status !== 'ready') sliceStates.delete(idx);
@@ -744,7 +746,7 @@
       if (!isEnabled) {
         text = '待机中：点击下方按钮按需切片识别并翻译';
       } else if (activeDesc) {
-        text = activeDesc;
+        text = busyCount > 1 ? `${activeDesc}（共 ${busyCount} 片并发）` : activeDesc;
       } else {
         const curSt = sliceStates.get(currentSliceIndex);
         if (curSt && curSt.status === 'ready') {
@@ -1111,9 +1113,15 @@
 
   async function ensureSliceReady(sliceIndex, opts = {}) {
     if (!canScheduleSubtitles() || sliceIndex < 0 || sliceIndex >= slices.length) return;
-    if (inFlightSlices.size >= 2 && !inFlightSlices.has(sliceIndex)) {
-      if (opts.forceRetry) updateUiStatus('已有两片正在处理，请稍后再试');
-      return;
+    const isManual = Boolean(opts.manual || opts.forceRetry);
+    // Cap only automatic background scheduling at 2 concurrent auto slices;
+    // explicit manual slice clicks can pre-translate multiple slices in parallel freely!
+    if (!isManual && !inFlightSlices.has(sliceIndex)) {
+      let autoInFlight = 0;
+      for (const idx of inFlightSlices.keys()) {
+        if (!manualInFlightSlices.has(idx)) autoInFlight++;
+      }
+      if (autoInFlight >= 2) return;
     }
     const mySession = sessionId;
 
@@ -1121,6 +1129,7 @@
     // Prevents concurrent timeupdate/play/seeked events from launching duplicate ASR jobs
     // that abort each other and oscillate "切片 -> ASR -> 切片 -> ASR".
     if (inFlightSlices.has(sliceIndex)) {
+      if (isManual) manualInFlightSlices.add(sliceIndex);
       return;
     }
 
@@ -1155,6 +1164,7 @@
 
     const myRunToken = ++sliceRunSeq;
     inFlightSlices.set(sliceIndex, myRunToken);
+    if (isManual) manualInFlightSlices.add(sliceIndex);
     const isStillOwner = () => canScheduleSubtitles() && mySession === sessionId && inFlightSlices.get(sliceIndex) === myRunToken;
 
     const slice = slices[sliceIndex];
@@ -1373,6 +1383,7 @@
       checkpoints.delete(myRunToken);
       if (inFlightSlices.get(sliceIndex) === myRunToken) {
         inFlightSlices.delete(sliceIndex);
+        manualInFlightSlices.delete(sliceIndex);
       }
     }
   }
@@ -2164,6 +2175,7 @@
     initPromise = null;
     initFailedMessage = '';
     inFlightSlices.clear();
+    manualInFlightSlices.clear();
     slices = [];
     sliceStates.clear();
     mergedCues = [];

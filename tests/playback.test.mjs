@@ -280,3 +280,32 @@ test('a rolled-back IndexedDB write does not discard a recovery checkpoint', asy
   assert.equal(await cache.putTransSlice({key:'demo'}), false);
   assert.equal(attempts, 2);
 });
+
+test('manual slice clicks can translate more than two slices in parallel and survive small seeks', async()=>{
+  const {app,api,video,calls,idle}=setup({prefetchLeadSeconds:0});
+  const gates = [0,1,2,3].map(()=>Promise.withResolvers());
+  app.onFetch = index => gates[index] && gates[index].promise.then(()=>null);
+
+  const jobs = [
+    api.slice(1, { forceRetry: true, manual: true }),
+    api.slice(2, { forceRetry: true, manual: true }),
+    api.slice(3, { forceRetry: true, manual: true }),
+    api.slice(4, { forceRetry: true, manual: true })
+  ];
+  await tick(); await tick();
+  assert.equal(api.busy(), 4);
+  assert.equal(calls.length, 4);
+
+  // Small seek inside slice 0 must NOT cancel manually triggered pre-translations
+  video.currentTime = 10;
+  api.seek();
+  await delay(350);
+  assert.equal(api.busy() >= 4, true);
+
+  for (const g of gates) g.resolve();
+  await Promise.all(jobs);
+  await idle();
+  for (const idx of [1,2,3,4]) {
+    assert.equal(api.state(idx).status, 'ready');
+  }
+});

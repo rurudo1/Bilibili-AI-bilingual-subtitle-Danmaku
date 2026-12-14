@@ -597,11 +597,11 @@
           readyCount++;
           if (s.index === currentSliceIndex || !latestReadyDesc) {
             const secStr = st.cached
-              ? '缓存秒出'
+              ? '本地缓存 · 0费用'
               : st.elapsedMs > 0
                 ? `${(st.elapsedMs / 1000).toFixed(1)}s`
                 : '0 Token';
-            const modelStr = st.model ? ` · ${st.model}` : '';
+            const modelStr = st.cached ? '' : st.model ? ` · ${st.model}` : '';
             const countStr =
               st.translatedCount !== undefined && st.itemCount
                 ? `${st.translatedCount}/${st.itemCount}条`
@@ -655,7 +655,7 @@
           waiting_seg: '等待 B 站加载该 6 分钟弹幕分段',
           translating: `翻译中${st.batchProgress ? `（批 ${st.batchProgress}）` : ''}${st.model ? ` · ${st.model}` : ''}`,
           partial: `部分完成（${st.batchProgress || ''} · ${countLabel} · ${st.error || '点击补翻缺失部分'}）`,
-          ready: `已就绪（${countLabel}${st.elapsedMs ? ` · ${(st.elapsedMs / 1000).toFixed(1)}s` : st.cached ? ' · 缓存' : ''}）`,
+          ready: `已就绪（${countLabel}${st.elapsedMs ? ` · ${(st.elapsedMs / 1000).toFixed(1)}s` : st.cached ? ' · 本地缓存(0费用)' : ''}）`,
           error: `失败: ${st.error || '点击重试'}`
         };
         chip.title = `弹幕片 ${s.index + 1} (${formatTimeShort(s.nomStart)} - ${formatTimeShort(s.nomEnd)})\n状态: ${statusTextMap[st.status] || st.status}`;
