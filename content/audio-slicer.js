@@ -45,7 +45,71 @@
   function parseRangeStr(rangeStr) {
     const m = String(rangeStr || '').match(/^\s*(\d+)\s*-\s*(\d+)\s*$/);
     if (!m) return null;
-    return { start: Number(m[1]), end: Number(m[2]) };
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return null;
+    return { start, end };
+  }
+
+  // Each read must fit in memory, even if the CDN omits Content-Length. Leave
+  // room for Base64 expansion and the message envelope on the worker path.
+  const DIRECT_MAX_BYTES = 64 * 1024 * 1024;
+  const WORKER_MAX_BYTES = 40 * 1024 * 1024;
+
+  async function readAudioResponse(res, rangeStr, viaWorker = false) {
+    const range = parseRangeStr(rangeStr);
+    const expected = range ? range.end - range.start + 1 : 0;
+    const limit = viaWorker ? WORKER_MAX_BYTES : DIRECT_MAX_BYTES;
+    const reader = res.body?.getReader();
+    try {
+      if (rangeStr && !range) throw new Error('音频字节范围无效');
+      if (range) {
+        if (res.status !== 206) throw new Error('CDN 未按 Range 返回音频分段 (需要 HTTP 206)');
+        // A cross-origin response may not expose Content-Range to the page.
+        // Still require status 206 and the exact payload size in that case.
+        const header = res.headers.get('Content-Range');
+        if (header !== null || res.type !== 'cors') {
+          const match = header?.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+          if (!match || Number(match[1]) !== range.start || Number(match[2]) !== range.end ||
+              (match[3] !== '*' && Number(match[3]) <= range.end)) {
+            throw new Error('CDN 返回了错误的音频字节范围');
+          }
+        }
+      } else if (res.status !== 200) {
+        throw new Error(`CDN 拉取整段音频失败 (${res.status})`);
+      }
+      const size = res.headers.get('Content-Length');
+      const tooLarge = () => new Error(`音频下载超过单次 ${limit / 1024 / 1024} MiB 内存限制，已停止下载`);
+      if (expected > limit || Number(size) > limit) throw tooLarge();
+      if (expected && size !== null && Number(size) !== expected) throw new Error('音频分段长度不符');
+      if (!reader) throw new Error('音频响应没有内容');
+
+      const chunks = [];
+      let length = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        length += value.byteLength;
+        if (length > limit) throw tooLarge();
+        if (expected && length > expected) throw new Error('音频分段长度超出请求范围');
+        chunks.push(value);
+      }
+      if (!length || (expected && length !== expected) || (size !== null && length !== Number(size))) {
+        throw new Error('音频响应字节不完整');
+      }
+      const bytes = new Uint8Array(length);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return bytes;
+    } catch (err) {
+      reader?.cancel().catch(() => {});
+      throw err;
+    } finally {
+      reader?.releaseLock();
+    }
   }
 
   /**
@@ -56,6 +120,7 @@
     let offset = 0;
     let sidxOffset = -1;
     let sidxHeaderSize = 8;
+    let sidxEnd = 0;
 
     while (offset + 8 <= bytes.byteLength) {
       let size = view.getUint32(offset, false);
@@ -68,8 +133,10 @@
         size = bytes.byteLength - offset;
       }
       if (type === 'sidx') {
+        if (size < headerSize + 24 || offset + size > bytes.byteLength) throw new Error('sidx 索引不完整');
         sidxOffset = offset;
         sidxHeaderSize = headerSize;
+        sidxEnd = offset + size;
         break;
       }
       if (size < 8) break;
@@ -94,11 +161,13 @@
       p += 4;
       firstOffset = view.getUint32(p, false);
       p += 4;
-    } else {
+    } else if (version === 1) {
       earliestPresentationTime = readUint64BE(view, p);
       p += 8;
       firstOffset = readUint64BE(view, p);
       p += 8;
+    } else {
+      throw new Error('不支持的 sidx 版本');
     }
 
     p += 2; // reserved
@@ -110,16 +179,20 @@
     }
 
     const segments = [];
-    let currentByte = indexRangeEnd + 1 + firstOffset;
+    let currentByte = indexRangeEnd + 1 - (bytes.byteLength - sidxEnd) + firstOffset;
     let currentTime = earliestPresentationTime;
 
     for (let i = 0; i < referenceCount; i++) {
-      if (p + 12 > bytes.byteLength) break;
+      if (p + 12 > sidxEnd) throw new Error('sidx 索引项缺失');
       const word0 = view.getUint32(p, false);
       const subsegmentDuration = view.getUint32(p + 4, false);
       p += 12;
 
       const referencedSize = word0 & 0x7fffffff;
+      if (word0 >>> 31 || !referencedSize || !subsegmentDuration ||
+          !Number.isSafeInteger(currentByte + referencedSize) || !Number.isSafeInteger(currentTime + subsegmentDuration)) {
+        throw new Error('sidx 音频分段信息无效');
+      }
       const startTime = currentTime / timescale;
       const endTime = (currentTime + subsegmentDuration) / timescale;
 
@@ -259,31 +332,25 @@
   }
 
   async function decodeAndResampleTo16kMono(arrayBuffer) {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new AudioCtx();
-    try {
-      const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
-      const targetSampleRate = 16000;
-      const targetLength = Math.max(1, Math.ceil(decoded.duration * targetSampleRate));
-      const offline = new OfflineAudioContext(1, targetLength, targetSampleRate);
-      const source = offline.createBufferSource();
-      source.buffer = decoded;
-      source.connect(offline.destination);
-      source.start(0);
-      const rendered = await offline.startRendering();
-      return {
-        pcm: rendered.getChannelData(0),
-        sampleRate: targetSampleRate,
-        duration: rendered.duration
-      };
-    } finally {
-      ctx.close().catch(() => {});
+    // decodeAudioData resamples at the context rate and consumes its buffer.
+    // Both callers own their input, so no extra copy or live audio device is needed.
+    const sampleRate = 16000;
+    const decoded = await new OfflineAudioContext(1, 1, sampleRate).decodeAudioData(arrayBuffer);
+    if (decoded.numberOfChannels === 1) {
+      return { pcm: decoded.getChannelData(0), sampleRate, duration: decoded.duration };
     }
+    const offline = new OfflineAudioContext(1, decoded.length, sampleRate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start(0);
+    const rendered = await offline.startRendering();
+    return { pcm: rendered.getChannelData(0), sampleRate, duration: rendered.duration };
   }
 
   function buildSlicePlan(totalDuration, settings) {
     const dur = Math.max(0, Number(totalDuration) || 0);
-    if (dur <= 0) return [];
+    if (!Number.isFinite(dur) || dur <= 0) return [];
 
     const firstLen = Math.max(20, Math.min(300, Number(settings.firstSliceSeconds) || 75));
     const regularLen = Math.max(30, Math.min(600, Number(settings.sliceSeconds) || 150));
@@ -328,22 +395,26 @@
     }
 
     async fetchRangeBytes(url, rangeStr) {
+      const range = parseRangeStr(rangeStr);
+      if (rangeStr && (!range || range.end - range.start + 1 > DIRECT_MAX_BYTES)) {
+        throw new Error('音频分段字节范围无效或过大');
+      }
       // 1. Primary: direct fetch in page's bilibili origin (fast, no base64 overhead)
+      let res;
       try {
         const headers = {};
-        if (rangeStr) headers.Range = `bytes=${rangeStr}`;
-        const res = await fetch(url, {
+        if (range) headers.Range = `bytes=${range.start}-${range.end}`;
+        res = await fetch(url, {
           method: 'GET',
           headers,
           credentials: 'omit',
           mode: 'cors'
         });
-        if (res.ok || res.status === 206) {
-          return new Uint8Array(await res.arrayBuffer());
-        }
       } catch {
         // Fall through to service worker fetch with DNR Referer rule
       }
+      if (res?.ok) return readAudioResponse(res, rangeStr);
+      res?.body?.cancel().catch(() => {});
 
       // 2. Fallback: background service worker fetch
       const resp = await chrome.runtime.sendMessage({
@@ -354,12 +425,16 @@
       if (!resp || !resp.ok) {
         throw new Error((resp && resp.error) || '拉取音频数据失败');
       }
-      return base64ToUint8Array(resp.base64);
+      const bytes = base64ToUint8Array(resp.base64);
+      if (range && (resp.status !== 206 || bytes.byteLength !== range.end - range.start + 1)) {
+        throw new Error('后台返回的音频分段范围不符');
+      }
+      return bytes;
     }
 
     async fetchRangeWithUrls(urls, rangeStr) {
       let lastErr = null;
-      const ordered = this.activeUrl
+      const ordered = this.activeUrl && urls.includes(this.activeUrl)
         ? [this.activeUrl, ...urls.filter((u) => u !== this.activeUrl)]
         : urls;
 
@@ -395,14 +470,17 @@
           continue;
         }
 
-        try {
-          const [initBytes, sidxBytes] = await Promise.all([
-            this.fetchRangeWithUrls(stream.urls, stream.initialization),
-            this.fetchRangeWithUrls(stream.urls, stream.indexRange)
-          ]);
-          const parsed = parseSidxBox(sidxBytes, idxRange.end);
-          if (parsed.segments.length > 0) {
+        // Keep init and index on the same representation. Publish the selected
+        // URL only after parsing succeeds, including for backup CDN URLs.
+        for (const url of stream.urls) {
+          try {
+            const [initBytes, sidxBytes] = await Promise.all([
+              this.fetchRangeBytes(url, stream.initialization),
+              this.fetchRangeBytes(url, stream.indexRange)
+            ]);
+            const parsed = parseSidxBox(sidxBytes, idxRange.end);
             this.mode = 'dash_sidx';
+            this.activeUrl = url;
             this.activeStream = stream;
             this.initBytes = initBytes;
             this.sidxSegments = parsed.segments;
@@ -412,9 +490,9 @@
               totalDuration: this.totalDuration,
               segmentCount: parsed.segments.length
             };
+          } catch (err) {
+            console.warn('[BiliQwen] sidx 初始化尝试失败，切换备用流:', err);
           }
-        } catch (err) {
-          console.warn('[BiliQwen] sidx 初始化尝试失败，切换备用流:', err);
         }
       }
 
@@ -515,8 +593,9 @@
 
   globalScope.BiliQwenSlicer = {
     BiliAudioSlicer,
+    readAudioResponse,
     buildSlicePlan,
     parseSidxBox,
     encodeWav16kMono
   };
-})(window);
+})(typeof window === 'undefined' ? globalThis : window);

@@ -1,5 +1,7 @@
-import { mergeSettings } from '../shared/config-esm.js';
+import { getEffectiveDanmakuTranslateConfig, mergeSettings } from '../shared/config-esm.js';
+import { applySettingsPatch, credentialOrigins, endpointOrigin, guardCredentials } from '../shared/settings-patch.js';
 import { transcribeWavSlice, testDashScopeAsrConnection } from './dashscope-asr.js';
+import '../content/audio-slicer.js';
 import {
   translateSliceCues,
   translateDanmakuSlice,
@@ -77,13 +79,43 @@ function uint8ArrayToBase64(bytes) {
   return btoa(binary);
 }
 
-async function getStoredSettings(overrideSettings) {
+async function readSettings() {
   const stored = await chrome.storage.local.get('biliqwen_settings');
-  const merged = mergeSettings(stored.biliqwen_settings);
-  if (overrideSettings && typeof overrideSettings === 'object') {
-    return mergeSettings(Object.assign({}, merged, overrideSettings));
+  return guardCredentials(mergeSettings(stored.biliqwen_settings));
+}
+
+// Serialize the complete read/modify/write across extension pages and video tabs.
+let settingsQueue = Promise.resolve();
+function saveSettings(patch, origins) {
+  const task = settingsQueue.then(async () => {
+    const settings = applySettingsPatch(await readSettings(), patch, origins);
+    await chrome.storage.local.set({ biliqwen_settings: settings });
+    return settings;
+  });
+  settingsQueue = task.catch(() => {});
+  return task;
+}
+
+async function getStoredSettings(overrideSettings) {
+  await settingsQueue;
+  const current = await readSettings();
+  return overrideSettings ? applySettingsPatch(current, overrideSettings) : current;
+}
+
+function checkTranslateCredentials(settings) {
+  const origins = credentialOrigins(settings);
+  if (origins.translateApiKey && origins.translateApiKey !== origins.dashscopeApiKey && !settings.translateApiKey) {
+    throw new Error('翻译和 ASR 的服务地址不同，请在设置中填写独立的翻译 API Key。');
   }
-  return merged;
+}
+
+function checkDanmakuRegion(settings) {
+  const cfg = getEffectiveDanmakuTranslateConfig(settings);
+  if (cfg.provider === 'follow') checkTranslateCredentials(settings);
+  if (['dashscope_cn', 'dashscope_intl'].includes(cfg.provider) &&
+      endpointOrigin(cfg.baseUrl) !== credentialOrigins(settings).dashscopeApiKey) {
+    throw new Error('弹幕和 ASR 的百炼服务地址不同，无法复用密钥。请使用同一地域或独立弹幕接口。');
+  }
 }
 
 function createAbortController(jobKey) {
@@ -126,8 +158,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'SAVE_SETTINGS': {
-          const settings = mergeSettings(message.settings);
-          await chrome.storage.local.set({ biliqwen_settings: settings });
+          const settings = await saveSettings(message.patch ?? message.settings, message.origins);
           sendResponse({ ok: true, settings });
           return;
         }
@@ -206,11 +237,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             method: 'GET',
             headers
           });
-          if (!res.ok && res.status !== 206) {
-            throw new Error(`CDN 拉取音频失败 (${res.status})`);
-          }
-          const buf = await res.arrayBuffer();
-          const bytes = new Uint8Array(buf);
+          const bytes = await globalThis.BiliQwenSlicer.readAudioResponse(res, message.range, true);
           sendResponse({
             ok: true,
             base64: uint8ArrayToBase64(bytes),
@@ -261,6 +288,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (settings.displayMode === 'hidden' || settings.displayMode === 'orig_only') {
               throw new DOMException('已暂停翻译', 'AbortError');
             }
+            checkTranslateCredentials(settings);
             const completedBatches = message.completedBatches || [];
             const translatedCues = await translateSliceCues({
               completedBatches,
@@ -298,6 +326,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           try {
             const settings = await getStoredSettings(message.settingsOverride);
             if (!settings.danmakuEnabled) throw new DOMException('弹幕翻译已关闭', 'AbortError');
+            checkDanmakuRegion(settings);
             const dict = await translateDanmakuSlice({
               items: message.items || [],
               subtitleContext: message.subtitleContext || [],
@@ -321,6 +350,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'TEST_TRANSLATE_CONNECTION': {
           const settings = await getStoredSettings(message.settings);
+          checkTranslateCredentials(settings);
           const info = await testTranslateConnection(settings);
           sendResponse({ ok: true, info });
           return;
@@ -328,6 +358,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'TEST_DANMAKU_CONNECTION': {
           const settings = await getStoredSettings(message.settings);
+          checkDanmakuRegion(settings);
           const info = await testDanmakuConnection(settings);
           sendResponse({ ok: true, info });
           return;

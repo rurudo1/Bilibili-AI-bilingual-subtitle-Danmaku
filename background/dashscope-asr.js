@@ -260,6 +260,12 @@ export async function pollTranscriptionTask(taskId, settings, onStatus, signal) 
 
 const SPLIT_PUNCT = /[。？！；?!;，,、]/;
 
+function hasValidTiming(item) {
+  const isTime = (value) => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) &&
+    Number.isFinite(Number(value)) && Number(value) >= 0;
+  return isTime(item?.begin_time) && isTime(item?.end_time) && Number(item.end_time) >= Number(item.begin_time);
+}
+
 function splitLongSentenceWithWords(sentence, offsetSec, maxChars) {
   const words = Array.isArray(sentence.words) ? sentence.words : null;
   const fullText = (sentence.text || '').trim();
@@ -267,9 +273,21 @@ function splitLongSentenceWithWords(sentence, offsetSec, maxChars) {
   const baseEnd = (Number(sentence.end_time) || 0) / 1000 + offsetSec;
 
   if (!fullText) return [];
-  if (!words || words.length < 2 || fullText.length <= maxChars) {
-    return [{ start: baseStart, end: Math.max(baseEnd, baseStart + 0.3), text: fullText }];
+  const whole = [{ start: baseStart, end: Math.max(baseEnd, baseStart + 0.3), text: fullText }];
+  if (!words || words.length < 2 || fullText.length <= maxChars) return whole;
+
+  // Timestamps identify split points. Use the original text for punctuation
+  // and spaces, which the ASR word list often omits.
+  const offsets = [];
+  let cursor = 0;
+  for (const word of words) {
+    const token = typeof word?.text === 'string' ? word.text.trim() : '';
+    const index = token ? fullText.indexOf(token, cursor) : -1;
+    if (index < 0 || !hasValidTiming(word)) return whole;
+    offsets.push(index);
+    cursor = index + token.length;
   }
+  offsets[0] = 0;
 
   const chunks = [];
   let bufText = '';
@@ -279,7 +297,7 @@ function splitLongSentenceWithWords(sentence, offsetSec, maxChars) {
 
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    const wText = (w.text || '') + (w.punctuation || '');
+    const wText = fullText.slice(offsets[i], offsets[i + 1]);
     const wStart = (Number(w.begin_time) || 0) / 1000 + offsetSec;
     const wEnd = (Number(w.end_time) || 0) / 1000 + offsetSec;
 
@@ -304,7 +322,7 @@ function splitLongSentenceWithWords(sentence, offsetSec, maxChars) {
     chunkEnd = wEnd;
     prevEnd = wEnd;
 
-    const endsWithPunct = wText.length > 0 && SPLIT_PUNCT.test(wText[wText.length - 1]);
+    const endsWithPunct = SPLIT_PUNCT.test(wText.trimEnd().slice(-1));
     if (endsWithPunct && bufText.trim().length >= Math.max(10, Math.floor(maxChars * 0.55))) {
       chunks.push({
         start: chunkStart,
@@ -335,16 +353,16 @@ export async function fetchAndParseTranscription(transcriptionUrl, wavStartSec, 
   }
   const data = await res.json();
 
-  let rawSentences = [];
-  if (Array.isArray(data.transcripts) && data.transcripts.length > 0) {
-    // Prefer channel 0 or merge all channels sorted by begin_time
-    for (const tr of data.transcripts) {
-      if (Array.isArray(tr.sentences)) {
-        rawSentences = rawSentences.concat(tr.sentences);
-      }
+  // Never cache an error payload as a successfully transcribed silent slice.
+  let rawSentences = data?.sentences;
+  if (Array.isArray(data?.transcripts) && data.transcripts.length > 0) {
+    if (data.transcripts.some((channel) => !Array.isArray(channel?.sentences))) {
+      throw new Error('ASR 转写结果格式异常，缺少声道句子列表');
     }
-  } else if (Array.isArray(data.sentences)) {
-    rawSentences = data.sentences;
+    rawSentences = data.transcripts.flatMap((channel) => channel.sentences);
+  }
+  if (!Array.isArray(rawSentences) || rawSentences.some((s) => typeof s?.text !== 'string' || !hasValidTiming(s))) {
+    throw new Error('ASR 转写结果格式异常，缺少有效句子列表或时间戳');
   }
 
   rawSentences.sort((a, b) => (Number(a.begin_time) || 0) - (Number(b.begin_time) || 0));

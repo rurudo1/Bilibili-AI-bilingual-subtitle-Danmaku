@@ -30,12 +30,13 @@ function setup(patch = {}, db = new Map()) {
   const video = {currentTime: 0, paused: false, duration: 3600};
   const calls = [], log = [], errors = [];
   const document = {hidden:false, querySelector:()=>null, addEventListener(name, cb) {this[name] = cb}};
-  const settings = mergeSettings({dashscopeApiKey:'offline', translateBaseUrl:'https://offline.invalid', ...patch});
+  const settings = mergeSettings({dashscopeApiKey:'offline', translateReuseDashscopeKey:false, translateApiKey:'offline', translateBaseUrl:'https://offline.invalid', ...patch});
   store = {biliqwen_settings: settings};
   const app = vm.createContext({
     chrome: {storage: {onChanged:{addListener: cb=>{app.change = cb}}},
       runtime: {onMessage: {addListener:cb=>{content = cb}},sendMessage: msg => {
         log.push(msg.type);
+        if (msg.type === 'RUN_SLICE_ASR' && app.asr) return Promise.resolve(app.asr(msg.sliceIndex));
         return new Promise(resolve => worker(structuredClone(msg),{tab:{id:8},documentId:'doc'},resolve));
       }}},
     document, video, settings, TextDecoder, setTimeout, clearTimeout, addEventListener:noop,
@@ -47,6 +48,8 @@ function setup(patch = {}, db = new Map()) {
     vm.runInContext(source(path),app);
   }
   Object.assign(app.BiliQwenCache,{
+    async getAsrSlice(key) {return structuredClone(db.get(key))},
+    async putAsrSlice(rec) {db.set(rec.key, structuredClone(rec)); return true},
     async getTransSlice(key) {return structuredClone(db.get(key))},
     async putTransSlice(rec) {db.set(rec.key, structuredClone(rec)); return true},
     async deleteTransSlice(key) {return db.delete(key)}
@@ -60,6 +63,11 @@ function setup(patch = {}, db = new Map()) {
     slices=buildSlicePlan(3600,settings);
     danmakuManager.mount=()=>{};
     window.api={
+      merged:()=>mergedCues, pick:pickBestOfficialTrack,
+      useAsr() {
+        activeOfficialTrack=null; officialSourceCues=null;
+        slicer={extractSliceWavBase64:async()=>({isSilent:false})};
+      },
       busy:()=>inFlightSlices.size, state:i=>sliceStates.get(i), schedule:scheduleForCurrentTime,
       toggle:toggleEnabled, seek:onSeeked, slice:ensureSliceReady,
       init(gate, noTrack=false) {
@@ -189,4 +197,86 @@ test('automatic ASR fallback can be turned off even with stored credentials', as
   await api.init(null,true); await tick();
   assert.equal(calls.length,0);
   assert.ok(!log.includes('RUN_SLICE_ASR'));
+});
+
+test('only missing lines survive as pending work after reload and never count as ready', async () => {
+  const db = new Map();
+  const { app, api, calls } = setup({}, db);
+  app.onFetch = index => Response.json({choices:[{message:{content:JSON.stringify({
+    translations: calls[index].filter(row => row.text !== '原文9').map(row => ({id: row.id, text: '译'+row.text}))
+  })}}]});
+  await api.slice(0);
+  assert.deepEqual(calls.map(batch => batch.length), [25,1]);
+  assert.equal(api.state(0).status, 'error');
+  assert.match(api.state(0).error, /1 行未译/);
+  assert.equal(api.merged()[9].trans, '');
+  assert.equal(api.merged()[9].missing, true);
+  assert.equal(api.merged()[10].trans, '译原文10');
+  assert.equal(db.size, 1);
+  assert.ok([...db.keys()][0].endsWith('::partial'));
+  await api.schedule();
+  assert.equal(calls.length, 2);
+  const retry = setup({}, db);
+  await retry.api.slice(0);
+  assert.deepEqual(retry.calls.flat().map(row => row.text), ['原文9']);
+  assert.equal(retry.api.state(0).status, 'ready');
+  assert.equal(retry.api.merged()[9].trans, '译文原文9');
+  assert.equal(db.size, 1);
+  assert.ok(![...db.keys()][0].endsWith('::partial'));
+  const replay = setup({}, db);
+  await replay.api.slice(0);
+  assert.equal(replay.calls.length, 0);
+});
+
+test('drifting ASR cuts keep the crossing sentence once in either seek direction', async () => {
+  for (const order of [[0,1],[1,0]]) {
+    const { app, api, calls } = setup();
+    api.useAsr();
+    app.asr = i => ({ok:true, sentences:i ? [
+      {start:71,end:74,text:'前片填充'}, {start:74.25,end:75.55,text:'跨片'}, {start:76,end:78,text:'后句'}
+    ] : [
+      {start:71,end:74,text:'前句'}, {start:74.45,end:75.75,text:'跨片'}, {start:76,end:78,text:'后片填充'}
+    ]});
+    for (const i of order) await api.slice(i);
+    assert.deepEqual(Array.from(api.merged(), c => c.text), ['前句','跨片','后句']);
+    assert.deepEqual(Array.from(api.merged(), c => c.trans), ['译文前句','译文跨片','译文后句']);
+    assert.equal(calls.flat().filter(c => c.text === '跨片').length, 1);
+  }
+});
+
+test('automatic selection prefers the source language and respects the AI track switch', () => {
+  const tracks = [
+    {lan:'en',subtitle_url:'en.json'}, {lan:'ai-zh-CN',isAi:true,subtitle_url:'auto.json'}
+  ];
+  const { api } = setup({targetLanguage:'en',asrLanguage:'zh'});
+  assert.equal(api.pick(tracks).lan, 'ai-zh-CN');
+  assert.equal(api.pick([...tracks,{lan:'zh-Hans',subtitle_url:'zh.json'}]).lan, 'zh-Hans');
+  assert.equal(setup({useBilibiliAiSubtitles:false}).api.pick(tracks).lan, 'en');
+});
+
+test('a rolled-back IndexedDB write does not discard a recovery checkpoint', async () => {
+  let attempts = 0;
+  const indexedDB = {open() {
+    const req = {};
+    queueMicrotask(() => {
+      if (++attempts === 1) return req.onerror();
+      req.result = {transaction() {
+        const tx = {objectStore:()=>({put() {
+          const put = {};
+          queueMicrotask(() => { put.onsuccess?.(); tx.onabort?.(); });
+          return put;
+        }})};
+        return tx;
+      }};
+      req.onsuccess();
+    });
+    return req;
+  }};
+  const context = vm.createContext({indexedDB});
+  context.window = context;
+  vm.runInContext(source('content/cache.js'), context);
+  const cache = context.BiliQwenCache;
+  assert.equal(await cache.putTransSlice({key:'demo'}), false);
+  assert.equal(await cache.putTransSlice({key:'demo'}), false);
+  assert.equal(attempts, 2);
 });

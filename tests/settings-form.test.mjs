@@ -32,12 +32,13 @@ test('options page keeps explicit zeroes, disabled switches, legacy batch size a
     subtitleDisableThinking: false, customPriceInputPerM: '0', customPriceOutputPerM: '0'
   };
   let saved;
-  globalThis.chrome = { runtime: { async sendMessage({ type, settings }) {
+  globalThis.chrome = { runtime: { async sendMessage({ type, patch }) {
     if (type === 'GET_SETTINGS') return { ok: true, settings: stored };
     if (type === 'GET_MONTHLY_USAGE') return { ok: true, usage: {} };
     assert.equal(type, 'SAVE_SETTINGS');
-    saved = settings;
-    return { ok: true, settings };
+    assert.equal('targetLanguage' in patch, false);
+    saved = { ...stored, ...saved, ...patch };
+    return { ok: true, settings: saved };
   } } };
   t.after(() => { delete globalThis.document; delete globalThis.chrome; });
   t.mock.method(globalThis, 'setTimeout', () => 0); // Ignore the toast timer.
@@ -72,4 +73,24 @@ test('options page keeps explicit zeroes, disabled switches, legacy batch size a
   assert.equal(saved.asrMonthlyMinutesLimit, 90);
   assert.equal(saved.allowAsrFallback, true);
   assert.equal(saved.subtitleDisableThinking, true);
+
+  fields.translatePreset.value = 'openai';
+  fields.translatePreset.onchange();
+  fields.translateApiKey.value = 'sub';
+  fields.translateBaseUrl.value = 'https://api.openai.com/other';
+  fields.translateBaseUrl.oninput();
+  assert.equal(fields.translateApiKey.value, 'sub');
+  fields.translatePreset.value = 'deepseek';
+  fields.translatePreset.onchange();
+  assert.equal(fields.translateApiKey.value, '');
+  fields.dashscopeApiKey.value = 'asr';
+  fields.dashscopeRegion.value = 'intl';
+  fields.dashscopeRegion.onchange();
+  assert.equal(fields.dashscopeApiKey.value, '');
+  fields.danmakuCustomBaseUrl.value = 'https://example.org/v1';
+  fields.danmakuCustomBaseUrl.oninput();
+  fields.danmakuCustomApiKey.value = 'dm';
+  fields.danmakuCustomBaseUrl.value = 'https://example.org:9443/v2';
+  fields.danmakuCustomBaseUrl.oninput();
+  assert.equal(fields.danmakuCustomApiKey.value, '');
 });

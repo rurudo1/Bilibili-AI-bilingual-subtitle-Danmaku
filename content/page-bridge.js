@@ -5,8 +5,9 @@
   window.__BILIQWEN_BRIDGE_INSTALLED__ = true;
 
   const state = {
-    playInfoByCid: new Map(), // cid -> playurl json
-    playCidByBvid: new Map(), // explicit bvid (from playurl query param only) -> cid
+    playInfoByCid: new Map(), // cid -> { json, bvid, aid, epId }
+    playByEpisode: new Map(), // explicit ep_id -> { cid, aid, bvid }
+    routePlayback: null, // fallback only for a request made on this exact route
     viewMetaByBvid: new Map(), // bvid -> { bvid, aid, cid, pages, title, desc, owner, duration }
     viewMetaByAid: new Map(), // aid -> { bvid, aid, cid, pages, title, desc, owner, duration }
     officialSubtitleByCid: new Map(), // cid -> { cid, aid, bvid, hasSubs, tracks }
@@ -37,6 +38,11 @@
     const aid = extractAidFromUrl();
     const p = Math.max(1, Number(getUrlParam('p')) || 1);
     const qCid = Number(getUrlParam('cid')) || 0;
+    const bangumi = window.location.pathname.match(/\/(bangumi\/play\/(ep|ss)\d+)/i);
+    if (bangumi) {
+      const epId = bangumi[2].toLowerCase() === 'ss' && Number(getUrlParam('ep_id') || getUrlParam('epid'));
+      return `${bangumi[1].toLowerCase()}${epId ? `::ep=${epId}` : ''}::p=${p}${qCid ? `::c=${qCid}` : ''}`;
+    }
     const base = bvid
       ? bvid.toLowerCase()
       : aid
@@ -49,8 +55,9 @@
     const nextRoute = getNormalizedRoute();
     if (nextRoute === state.lastNormalizedRoute) return;
     state.lastNormalizedRoute = nextRoute;
+    state.routePlayback = null;
     postToContent('SPA_URL_CHANGED', {
-      url: window.location.href,
+      url: stripQuery(window.location.href),
       bvid: extractBvidFromUrl(),
       aid: extractAidFromUrl(),
       p: Math.max(1, Number(getUrlParam('p')) || 1)
@@ -75,7 +82,8 @@
   if (window.navigation && typeof window.navigation.addEventListener === 'function') {
     window.navigation.addEventListener('navigatesuccess', () => notifyUrlChanged());
   }
-  state.lastNormalizedRoute = getNormalizedRoute();
+  const initialRoute = getNormalizedRoute();
+  state.lastNormalizedRoute = initialRoute;
 
   function uint8ToBase64(bytes) {
     const chunkSize = 0x8000;
@@ -203,77 +211,99 @@
     if (m) return m[1];
     const qBv = getUrlParam('bvid');
     if (qBv && /^BV[a-zA-Z0-9]+$/i.test(qBv)) return qBv;
-    const ep = window.location.pathname.match(/\/bangumi\/play\/(ep\d+|ss\d+)/i);
-    if (ep) return ep[1];
     return '';
   }
 
+  function matchesVideo(video, bvid, aid) {
+    return video && (!bvid || String(video.bvid || '').toLowerCase() === bvid.toLowerCase()) &&
+      (!aid || Number(video.aid) === aid);
+  }
+
+  function resolveEpisode(route, init, routeKey, requestedCid) {
+    // The series/episode identifier in the path is not a BV ID. During SPA
+    // navigation the original epInfo and __playinfo__ can still be present.
+    const season = route[1].toLowerCase() === 'ss' ? Number(route[2]) : 0;
+    const episode = season ? Number(getUrlParam('ep_id') || getUrlParam('epid')) : Number(route[2]);
+    const active = init.epInfo || {};
+    const seasonId = Number(active.season_id || active.seasonId || init.mediaInfo?.season_id || init.season_id);
+    const sameSeason = !season || (seasonId ? season === seasonId : routeKey === initialRoute);
+    const idOf = ep => Number(ep?.ep_id || ep?.epId || ep?.id);
+    const valid = ep => ep && ep.cid && (!episode || idOf(ep) === episode) &&
+      (!requestedCid || Number(ep.cid) === requestedCid);
+    if (sameSeason && valid(active)) return active;
+    if (sameSeason && (episode || requestedCid)) {
+      for (const list of [init.epList, init.episodes, init.mediaInfo?.episodes]) {
+        const match = Array.isArray(list) && list.find(valid);
+        if (match) return match;
+      }
+    }
+    // Never promote an unrelated episode's playurl (e.g. next-episode preload).
+    const captured = state.playByEpisode.get(episode);
+    if (captured && (!season || season === captured.seasonId || (sameSeason && !captured.seasonId)) &&
+        (!requestedCid || requestedCid === captured.cid)) return captured;
+    return {};
+  }
+
+  function resolvePart(video, init, routeKey, requestedCid, part) {
+    const pages = Array.isArray(video.pages) ? video.pages : [];
+    const explicitPage = Boolean(getUrlParam('p'));
+    const play = state.routePlayback?.routeKey === routeKey ? state.routePlayback : null;
+    if (pages.length) {
+      // A list can supply cid without p. Only accept a CID in this video's
+      // pages. On conflicting selectors, wait for corroborating playback.
+      const index = requestedCid ? pages.findIndex(p => Number(p?.cid) === requestedCid) : part - 1;
+      const page = pages[index];
+      if (!page || (explicitPage && index !== part - 1 && play?.cid !== requestedCid)) return {};
+      return { cid: Number(page.cid), p: index + 1, duration: Number(page.duration) };
+    }
+    const initPart = Number(init?.p) || 1;
+    const knownCid = Number(video.cid || init?.cid) || 0;
+    if (requestedCid) {
+      if (requestedCid === knownCid && (!explicitPage || part === initPart)) return { cid: knownCid };
+      return play?.cid === requestedCid ? play : {};
+    }
+    return part === initPart && knownCid ? { cid: knownCid } : play || {};
+  }
+
   function collectSnapshot() {
+    const routeKey = getNormalizedRoute();
+    const requestedCid = Number(getUrlParam('cid')) || 0;
+    const pNum = Math.max(1, Number(getUrlParam('p')) || 1);
     const urlBvid = extractBvidFromUrl();
     const urlAid = extractAidFromUrl();
-    const pNum = Math.max(1, Number(getUrlParam('p')) || 1);
-
-    const initState = window.__INITIAL_STATE__ || {};
-    const initVideoData = initState.videoData || {};
-    const initEpInfo = initState.epInfo || {};
-    const initBvid = initVideoData.bvid || initState.bvid || initEpInfo.bvid || '';
-    const initAid = Number(initVideoData.aid || initState.aid || initEpInfo.aid || 0);
-
-    // CRITICAL: In Bilibili SPA navigation, window.__INITIAL_STATE__ & window.__playinfo__
-    // stay stuck on the FIRST SSR-loaded video! Only trust them when bvid AND aid match the live URL.
-    const bvidMatchesInit = !urlBvid || (initBvid && initBvid.toLowerCase() === urlBvid.toLowerCase());
-    const aidMatchesInit = !urlAid || (initAid && initAid === urlAid);
-    const initMatchesUrl = bvidMatchesInit && aidMatchesInit;
-    const spaView =
-      (urlBvid ? state.viewMetaByBvid.get(urlBvid.toLowerCase()) : null) ||
-      (urlAid ? state.viewMetaByAid.get(urlAid) : null) ||
-      null;
-
-    const bvid = (spaView && spaView.bvid) || urlBvid || (initMatchesUrl ? initBvid : '') || '';
-    const videoData = spaView || (initMatchesUrl ? initVideoData : {});
-    const epInfo = initMatchesUrl ? initEpInfo : {};
-
-    let cid = 0;
-    if (Array.isArray(videoData.pages) && videoData.pages.length > 0) {
-      const pageObj = videoData.pages[pNum - 1] || videoData.pages[0];
-      if (pageObj && pageObj.cid) cid = Number(pageObj.cid);
-    }
-    if (!cid && videoData.cid) cid = Number(videoData.cid);
-    if (!cid && initMatchesUrl) cid = Number(initState.cid) || Number(epInfo.cid) || 0;
-    // Only use playurl cid if the playurl request EXPLICITLY carried this exact bvid (ignores sidebar hover previews!)
-    if (!cid && urlBvid && state.playCidByBvid.has(urlBvid.toLowerCase())) {
-      cid = Number(state.playCidByBvid.get(urlBvid.toLowerCase()));
-    }
-
-    let playSource = null;
-    if (cid && state.playInfoByCid.has(cid)) {
-      playSource = state.playInfoByCid.get(cid);
-    } else if (initMatchesUrl && pNum === (Number(initState.p) || 1) && window.__playinfo__) {
+    const bangumi = window.location.pathname.match(/\/bangumi\/play\/(ep|ss)(\d+)/i);
+    const init = window.__INITIAL_STATE__ || {};
+    const initialVideo = init.videoData || {};
+    const initIds = { bvid: initialVideo.bvid || init.bvid, aid: initialVideo.aid || init.aid };
+    const matchesInit = !bangumi && matchesVideo(initIds, urlBvid, urlAid) &&
+      Boolean(urlBvid || urlAid || routeKey === initialRoute);
+    const view = (urlBvid && state.viewMetaByBvid.get(urlBvid.toLowerCase())) ||
+      (urlAid && state.viewMetaByAid.get(urlAid));
+    const video = !bangumi && matchesVideo(view, urlBvid, urlAid) ? view : matchesInit ? initialVideo : {};
+    const ep = bangumi ? resolveEpisode(bangumi, init, routeKey, requestedCid) : null;
+    const part = ep || resolvePart(video, matchesInit ? init : null, routeKey, requestedCid, pNum);
+    const cid = Number(part.cid) || 0;
+    const bvid = String(part.bvid || video.bvid || urlBvid || (matchesInit && init.bvid) || '');
+    const aid = Number(part.aid || video.aid || urlAid || (matchesInit && init.aid)) || 0;
+    const captured = state.playInfoByCid.get(cid);
+    const epId = Number(ep?.ep_id || ep?.epId || ep?.id);
+    let playSource = captured && (!captured.epId || !epId || epId === captured.epId) &&
+      (!captured.bvid || !bvid || captured.bvid.toLowerCase() === bvid.toLowerCase()) &&
+      (!captured.aid || !aid || captured.aid === aid) ? captured.json : null;
+    const originalCid = Number(bangumi ? init.epInfo?.cid :
+      init.cid || initialVideo.pages?.[Number(init.p) - 1]?.cid || initialVideo.cid);
+    if (!playSource && cid && routeKey === initialRoute && (bangumi || matchesInit) &&
+        (originalCid ? originalCid === cid : matchesInit && (part.p || pNum) === (Number(init.p) || 1))) {
       playSource = window.__playinfo__;
     }
-
     const media = extractAudioStreams(playSource);
-    const duration =
-      media.duration ||
-      Number(videoData.duration) ||
-      Math.round((Number(epInfo.duration) || 0) / 1000) ||
-      0;
-
-    const owner =
-      (videoData.owner && videoData.owner.name) ||
-      (typeof videoData.owner === 'string' ? videoData.owner : '') ||
-      (initMatchesUrl && initState.upData && initState.upData.name) ||
-      '';
-
-    const title =
-      videoData.title ||
-      epInfo.share_copy ||
-      epInfo.long_title ||
+    const duration = media.duration ||
+      (bangumi ? Math.round((Number(ep.duration) || 0) / 1000) : part.duration || Number(video.duration)) || 0;
+    const owner = video.owner?.name || (typeof video.owner === 'string' ? video.owner : '') ||
+      (matchesInit && init.upData?.name) || '';
+    const title = video.title || ep?.share_copy || ep?.long_title ||
       document.title.replace(/_哔哩哔哩_bilibili$/i, '').trim();
-
-    const desc = videoData.desc || '';
-
-    const aid = Number(videoData.aid || (initMatchesUrl ? initState.aid || epInfo.aid : 0) || 0);
+    const desc = video.desc || '';
 
     // Strictly verify cid + aid + bvid before attaching official subtitles (zero cross-video leak!)
     let hasOfficialSubtitles = null;
@@ -289,11 +319,12 @@
     }
 
     return {
-      url: window.location.href,
+      url: stripQuery(window.location.href),
       bvid,
       aid,
       cid,
-      p: pNum,
+      routeKey,
+      p: part.p || pNum,
       title,
       desc,
       owner,
@@ -330,7 +361,7 @@
     return true;
   }
 
-  function handleCapturedUrl(urlStr, json) {
+  function handleCapturedUrl(urlStr, json, routeAtRequest = getNormalizedRoute()) {
     if (!urlStr || !json) return;
     if (urlStr.includes('/x/web-interface/wbi/view/detail') || urlStr.includes('/x/web-interface/view')) {
       try {
@@ -350,11 +381,7 @@
           if (metaObj.aid) state.viewMetaByAid.set(metaObj.aid, metaObj);
           const urlBvid = extractBvidFromUrl();
           const urlAid = extractAidFromUrl();
-          const matchesUrl =
-            (urlBvid && metaObj.bvid && urlBvid.toLowerCase() === String(metaObj.bvid).toLowerCase()) ||
-            (urlAid && metaObj.aid && urlAid === metaObj.aid) ||
-            (!urlBvid && !urlAid);
-          if (matchesUrl) {
+          if ((urlBvid || urlAid) && matchesVideo(metaObj, urlBvid, urlAid)) {
             postToContent('PLAYURL_UPDATED', collectSnapshot());
           }
         }
@@ -369,14 +396,27 @@
       try {
         const parsedUrl = new URL(urlStr, window.location.origin);
         const reqCid = Number(parsedUrl.searchParams.get('cid')) || 0;
-        // Read explicit bvid query param ONLY (never stamp current page URL bvid onto sidebar hover previews!)
-        const explicitBvid = (parsedUrl.searchParams.get('bvid') || '').trim();
+        const data = json.data || json.result || {};
+        const bvid = String(parsedUrl.searchParams.get('bvid') || data.bvid || '').trim();
+        const aid = Number(parsedUrl.searchParams.get('avid') || parsedUrl.searchParams.get('aid') || data.aid) || 0;
+        const epId = Number(parsedUrl.searchParams.get('ep_id') || parsedUrl.searchParams.get('epid'));
+        if (data.cid && Number(data.cid) !== reqCid) return;
+        if (data.ep_id && epId && Number(data.ep_id) !== epId) return;
+        if (data.aid && aid && Number(data.aid) !== aid) return;
+        if (data.bvid && bvid && String(data.bvid).toLowerCase() !== bvid.toLowerCase()) return;
         const media = extractAudioStreams(json);
         if (media.audioStreams.length > 0 || media.durlFallback) {
           if (reqCid) {
-            state.playInfoByCid.set(reqCid, json);
-            if (explicitBvid) {
-              state.playCidByBvid.set(explicitBvid.toLowerCase(), reqCid);
+            state.playInfoByCid.set(reqCid, { json, bvid, aid, epId });
+            if (epId && parsedUrl.pathname.includes('/pgc/')) {
+              const seasonId = Number(parsedUrl.searchParams.get('season_id')) || 0;
+              state.playByEpisode.set(epId, { cid: reqCid, bvid, aid, seasonId, epId });
+            }
+            const liveBvid = extractBvidFromUrl();
+            const liveAid = extractAidFromUrl();
+            if ((liveBvid || liveAid) && routeAtRequest === getNormalizedRoute() &&
+                matchesVideo({ bvid, aid }, liveBvid, liveAid)) {
+              state.routePlayback = { routeKey: routeAtRequest, cid: reqCid, bvid, aid };
             }
           }
           const snap = collectSnapshot();
@@ -418,7 +458,7 @@
                   console.log('[BiliQwen] 拦截到跨视频串台字幕URL，已丢弃:', {
                     finalAid,
                     finalCid,
-                    subtitle_url: s.subtitle_url
+                    subtitle_url: stripQuery(s.subtitle_url)
                   });
                   return false;
                 }
@@ -501,13 +541,14 @@
           urlStr.includes('/player/v2') ||
           (urlStr.includes('hdslb.com/bfs/') && urlStr.includes('subtitle')))
       ) {
+        const routeAtRequest = getNormalizedRoute();
         promise
           .then((resp) => {
             if (!resp || !resp.ok) return;
             return resp
               .clone()
               .json()
-              .then((json) => handleCapturedUrl(urlStr, json))
+              .then((json) => handleCapturedUrl(urlStr, json, routeAtRequest))
               .catch(() => {});
           })
           .catch(() => {});
@@ -547,6 +588,7 @@
         urlStr.includes('/player/v2') ||
         (urlStr.includes('hdslb.com/bfs/') && urlStr.includes('subtitle')))
     ) {
+      const routeAtRequest = getNormalizedRoute();
       this.addEventListener(
         'load',
         function () {
@@ -555,9 +597,9 @@
               const effectiveUrl = this.responseURL || urlStr;
               const text = this.responseType === '' || this.responseType === 'text' ? this.responseText : null;
               if (text) {
-                handleCapturedUrl(effectiveUrl, JSON.parse(text));
+                handleCapturedUrl(effectiveUrl, JSON.parse(text), routeAtRequest);
               } else if (this.responseType === 'json' && this.response) {
-                handleCapturedUrl(effectiveUrl, this.response);
+                handleCapturedUrl(effectiveUrl, this.response, routeAtRequest);
               }
             }
           } catch {

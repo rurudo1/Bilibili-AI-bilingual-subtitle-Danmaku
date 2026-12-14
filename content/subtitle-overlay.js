@@ -326,6 +326,8 @@
     }
 
     attachDragEvents() {
+      this.dragController = new AbortController();
+      const { signal } = this.dragController;
       this.subContainer.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
         e.stopPropagation();
@@ -333,7 +335,7 @@
         this.dragStartY = e.clientY;
         this.dragStartBottom = Number(this.settings && this.settings.bottomOffsetPercent) || 8;
         this.subContainer.classList.add('bq-dragging');
-      });
+      }, { signal });
 
       window.addEventListener('mousemove', (e) => {
         if (!this.isDragging || !this.hostEl) return;
@@ -344,7 +346,7 @@
         const nextPct = Math.max(2, Math.min(82, Math.round((this.dragStartBottom + deltaPct) * 10) / 10));
         this.subContainer.style.bottom = `${nextPct}%`;
         if (this.settings) this.settings.bottomOffsetPercent = nextPct;
-      });
+      }, { signal });
 
       window.addEventListener('mouseup', () => {
         if (!this.isDragging) return;
@@ -353,7 +355,7 @@
         if (this.callbacks.onBottomOffsetChange && this.settings) {
           this.callbacks.onBottomOffsetChange(this.settings.bottomOffsetPercent);
         }
-      });
+      }, { signal });
     }
 
     togglePanel(forceState) {
@@ -698,14 +700,17 @@
         this.origEl.style.display = 'block';
         this.origEl.textContent = cue.text;
       } else {
-        this.transEl.style.display = 'block';
+        this.transEl.style.display = cue.trans ? 'block' : 'none';
         this.origEl.style.display = 'block';
-        this.transEl.textContent = cue.trans || cue.text;
+        this.transEl.textContent = cue.trans || '';
         this.origEl.textContent = cue.text;
       }
     }
 
     unmount() {
+      this.dragController?.abort();
+      this.dragController = null;
+      this.isDragging = false;
       if (this.subContainer && this.subContainer.parentNode) {
         this.subContainer.parentNode.removeChild(this.subContainer);
       }

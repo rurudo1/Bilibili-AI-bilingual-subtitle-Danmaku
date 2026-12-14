@@ -89,11 +89,23 @@
   const diagLogs = [];
   function diag(tag, detail) {
     const ts = new Date().toTimeString().slice(0, 8);
-    const line = `[${ts}] ${tag} ${detail !== undefined ? (typeof detail === 'string' ? detail : JSON.stringify(detail)) : ''}`;
+    // Keep the clipboard and console on the same allowlist. Never log signed URLs,
+    // titles, user text, provider responses or arbitrary nested objects.
+    const safe = {};
+    for (const [key, value] of Object.entries(detail || {})) {
+      if (typeof value === 'boolean' || Number.isFinite(value) ||
+          (key === 'bvid' && /^BV[a-z0-9]+$/i.test(value)) ||
+          (key === 'track' && /^[a-z0-9-]{1,20}$/i.test(value)) ||
+          (key === 'ccDom' && ['visible', 'none', 'unknown'].includes(value)) ||
+          (['translated', 'batches'].includes(key) && /^\d+\/\d+$/.test(value))) {
+        if (typeof value !== 'object') safe[key] = value;
+      }
+    }
+    const line = `[${ts}] ${tag} ${JSON.stringify(safe)}`;
     diagLogs.push(line);
     if (diagLogs.length > 60) diagLogs.shift();
     try {
-      console.log('[BiliQwen]', tag, detail !== undefined ? detail : '');
+      console.log('[BiliQwen]', tag, safe);
     } catch {
       // Ignore
     }
@@ -173,7 +185,7 @@
       }, timeoutMs);
       pageReqResolvers.set(reqId, (snapshot) => {
         clearTimeout(timer);
-        resolve(snapshot);
+        resolve(snapshot?.routeKey && snapshot.routeKey !== getRouteKeyFromLocation() ? null : snapshot);
       });
       window.postMessage({ source: 'biliqwen-content', type: 'REQUEST_PAGE_INFO', requestId: reqId }, '*');
     });
@@ -316,7 +328,7 @@
         const usableTrack = pickBestOfficialTrack(currentSnapshot.officialSubtitles || [], { checkDom: true });
         // Hot-switch: if Qwen ASR already started before wbi/v2 arrived, cancel ASR immediately and switch to free official subtitles!
         if (isEnabled && !activeOfficialTrack && !forceQwenAsrForVideo && usableTrack) {
-          diag('HOT_SWITCH_OFFICIAL', { track: usableTrack.lan_doc, url: usableTrack.subtitle_url });
+          diag('HOT_SWITCH_OFFICIAL', { track: usableTrack.lan });
           stopSubtitleJobs();
           slicer = null;
           slices = [];
@@ -362,7 +374,7 @@
     onDanmakuToggle: (enabled) => updateSettingsPatch({ danmakuEnabled: Boolean(enabled) }),
     onDanmakuModeChange: async (dmMode) => {
       await updateSettingsPatch({ danmakuDisplayMode: dmMode });
-      danmakuManager.mount(overlay.hostEl, settings);
+      danmakuManager.mount(overlay.hostEl, settings, currentSnapshot);
     },
     onBottomOffsetChange: async (pct) => {
       await updateSettingsPatch({ bottomOffsetPercent: pct });
@@ -385,12 +397,13 @@
       if (!currentVideoKey) return;
       stopSubtitleJobs();
       stopDanmakuJobs();
-      await Cache.clearVideoCache(currentVideoKey);
+      const epoch = subtitleEpoch;
+      const key = currentVideoKey;
+      await Cache.clearVideoCache(key);
+      if (epoch !== subtitleEpoch || currentVideoKey !== key) return;
       sliceStates.clear();
       mergedCues = [];
-      danmakuManager.processedSlices.clear();
-      danmakuManager.failedSlices.clear();
-      danmakuManager.sliceStates.clear();
+      danmakuManager.clearTranslations();
       overlay.renderCue(null);
       renderDanmakuSlicesUi();
       updateUiStatus('已清除当前视频缓存');
@@ -408,9 +421,9 @@
     },
     onCopyDiagLog: async () => {
       const header = [
-        `URL: ${window.location.href}`,
+        `URL: ${window.location.origin}${window.location.pathname}`,
         `Key: ${currentVideoKey} | aid=${currentSnapshot && currentSnapshot.aid} | cid=${currentSnapshot && currentSnapshot.cid}`,
-        `BiliCCDom: ${getBilibiliPlayerSubtitleUiState()} | activeOfficial=${activeOfficialTrack ? activeOfficialTrack.lan_doc : 'none'}`,
+        `BiliCCDom: ${getBilibiliPlayerSubtitleUiState()} | activeOfficial=${activeOfficialTrack ? 'yes' : 'none'}`,
         '---'
       ];
       const text = header.concat(diagLogs).join('\n');
@@ -476,8 +489,7 @@
     if (patch.displayMode === 'hidden' || patch.displayMode === 'orig_only' || patch.targetLanguage) {
       stopSubtitleJobs();
     }
-    const next = Config.mergeSettings({ ...settings, ...patch });
-    const result = await safeSendMessage({ type: 'SAVE_SETTINGS', settings: next });
+    const result = await safeSendMessage({ type: 'SAVE_SETTINGS', patch });
     if (!result?.ok) updateUiStatus('未能保存设置，请重新加载页面', true);
   }
 
@@ -499,23 +511,22 @@
     if (area === 'local' && changes.biliqwen_settings && changes.biliqwen_settings.newValue) {
       const previous = settings;
       const prevTransSig = currentSnapshot
-        ? Config.getTranslateCacheSignature(settings, currentSnapshot.title)
+        ? Config.getTranslateCacheSignature(settings, currentSnapshot.title, currentSnapshot)
         : '';
       const prevDmSig = currentSnapshot
-        ? Config.getDanmakuCacheSignature(settings, currentSnapshot.title)
+        ? Config.getDanmakuCacheSignature(settings, currentSnapshot.title, currentSnapshot)
         : '';
       settings = Config.mergeSettings(changes.biliqwen_settings.newValue);
       overlay.applySettings(settings);
       const nextTransSig = currentSnapshot
-        ? Config.getTranslateCacheSignature(settings, currentSnapshot.title)
+        ? Config.getTranslateCacheSignature(settings, currentSnapshot.title, currentSnapshot)
         : '';
       const nextDmSig = currentSnapshot
-        ? Config.getDanmakuCacheSignature(settings, currentSnapshot.title)
+        ? Config.getDanmakuCacheSignature(settings, currentSnapshot.title, currentSnapshot)
         : '';
-      danmakuManager.mount(overlay.hostEl, settings);
-      const sourceChanged = ['allowAsrFallback', 'preferOfficialSubtitles', 'useBilibiliAiSubtitles',
-        'asrLanguage', 'asrModel', 'sliceOverlapSeconds', 'firstSliceSeconds', 'sliceSeconds']
-        .some(key => settings[key] !== previous[key]);
+      const sourceChanged = ['allowAsrFallback', 'preferOfficialSubtitles', 'useBilibiliAiSubtitles']
+        .some(key => settings[key] !== previous[key]) ||
+        Config.getAsrCacheSignature(previous) !== Config.getAsrCacheSignature(settings);
       if (sourceChanged) {
         stopSubtitleJobs();
         activeOfficialTrack = officialSourceCues = slicer = null;
@@ -533,13 +544,9 @@
         stopDanmakuJobs();
       }
       if (prevDmSig !== nextDmSig || sourceChanged) {
-        danmakuManager.translations.clear();
-        danmakuManager.translatedEvents = [];
-        danmakuManager.processedSlices.clear();
-        danmakuManager.failedSlices.clear();
-        danmakuManager.sliceStates.clear();
-        danmakuManager.panelCursor = 0;
+        danmakuManager.clearTranslations();
       }
+      danmakuManager.mount(overlay.hostEl, settings, currentSnapshot);
       if (settings.danmakuEnabled && !previous.danmakuEnabled) danmakuManager.failedSlices.clear();
       renderDanmakuSlicesUi();
       if (settings.danmakuEnabled && !document.hidden) scheduleDanmakuForCurrentTime();
@@ -668,11 +675,17 @@
     overlay.renderCue(cue);
   }
 
+  function overlapsCue(a, b) {
+    const overlap = Math.min(a.end, b.end) - Math.max(a.start, b.start);
+    const minDur = Math.max(0.2, Math.min(a.end - a.start, b.end - b.start));
+    return overlap / minDur > 0.65;
+  }
+
   function rebuildMergedCues() {
     const all = [];
     for (const s of slices) {
       const st = sliceStates.get(s.index);
-      if (st && st.status === 'ready' && Array.isArray(st.cues)) {
+      if (Array.isArray(st?.cues)) {
         for (const c of st.cues) all.push(c);
       }
     }
@@ -683,11 +696,10 @@
     for (const c of all) {
       const prev = deduped[deduped.length - 1];
       if (prev) {
-        const overlap = Math.min(prev.end, c.end) - Math.max(prev.start, c.start);
-        const minDur = Math.max(0.2, Math.min(prev.end - prev.start, c.end - c.start));
-        if (overlap / minDur > 0.65 && (prev.text === c.text || prev.text.includes(c.text) || c.text.includes(prev.text))) {
-          if (c.text.length > prev.text.length) {
-            deduped[deduped.length - 1] = c;
+        if (overlapsCue(prev, c) && (prev.text === c.text || prev.text.includes(c.text) || c.text.includes(prev.text))) {
+          if ((prev.missing && !c.missing) ||
+              (Boolean(c.missing) === Boolean(prev.missing) && c.text.length > prev.text.length)) {
+            deduped[deduped.length - 1] = { ...c };
           }
           continue;
         }
@@ -821,17 +833,17 @@
     );
     if (candidates.length === 0) return null;
 
-    const wantLang = (settings.asrLanguage || 'zh').toLowerCase();
-    const scoreTrack = (t) => {
-      let score = t.isAi ? 10 : 100; // Prefer human-authored subtitles strongly over Bilibili auto-AI
-      const lan = String(t.lan || '').toLowerCase();
-      if (wantLang !== 'auto') {
-        if (lan === wantLang || lan.startsWith(`${wantLang}-`) || lan === `ai-${wantLang}`) {
-          score += 50;
-        }
-      } else if (lan.includes('zh')) {
-        score += 20;
-      }
+    // Prefer the requested source over an existing target-language translation.
+    // Within a language, prefer human captions. Keep all allowed tracks as fallback.
+    const lang = code => String(code || '').toLowerCase().replace(/^ai-/, '').split(/[-_]/)[0];
+    const source = lang(settings.asrLanguage || 'zh');
+    const target = lang(settings.targetLanguage);
+    const scoreTrack = t => {
+      const track = lang(t.lan);
+      let score = t.isAi ? 0 : 1;
+      if (source !== 'auto' && track === source) score += 8;
+      if (source === 'auto' && track === 'zh') score += 2;
+      if (track && track === target && source !== target) score -= 4;
       return score;
     };
 
@@ -928,7 +940,11 @@
 
       const snap = (await requestPageInfo()) || currentSnapshot;
       if (stale()) return false;
-      if (snap) {
+      if (snap?.cid && prevCid && Number(snap.cid) !== prevCid) {
+        handleSnapshotUpdate(snap);
+        return false;
+      }
+      if (snap?.cid) {
         // Never lose previously captured official subtitle tracks ONLY when it is the exact same cid
         const sameCid = prevCid > 0 && Number(snap.cid) === prevCid;
         if (sameCid && (!snap.officialSubtitles || snap.officialSubtitles.length === 0) && prevOfficialSubs.length > 0) {
@@ -975,8 +991,7 @@
             diag('OFFICIAL_REJECT_NO_CC_BTN', {
               bvid: currentSnapshot.bvid,
               cid: currentSnapshot.cid,
-              track: bestTrack.lan_doc,
-              url: bestTrack.subtitle_url
+              track: bestTrack.lan
             });
             currentSnapshot.officialSubtitles = [];
             currentSnapshot.hasOfficialSubtitles = false;
@@ -989,8 +1004,7 @@
             bvid: currentSnapshot.bvid,
             aid: currentSnapshot.aid,
             cid: currentSnapshot.cid,
-            track: bestTrack.lan_doc,
-            url: bestTrack.subtitle_url.slice(0, 90)
+            track: bestTrack.lan
           });
           updateUiStatus(`正在免费拉取 B 站${bestTrack.lan_doc || '自带字幕'}...`);
           // Do NOT silently fall back to paid Qwen ASR when official track exists!
@@ -1022,7 +1036,8 @@
         if (stale()) return false;
         const freshPlaySnap = await requestPageInfo();
         if (stale()) return false;
-        if (freshPlaySnap && ((freshPlaySnap.audioStreams && freshPlaySnap.audioStreams.length) || freshPlaySnap.durlFallback)) {
+        if (freshPlaySnap && Number(freshPlaySnap.cid) === Number(currentSnapshot?.cid) &&
+            ((freshPlaySnap.audioStreams && freshPlaySnap.audioStreams.length) || freshPlaySnap.durlFallback)) {
           currentSnapshot = Object.assign({}, currentSnapshot, freshPlaySnap);
         }
       }
@@ -1035,7 +1050,6 @@
         bvid: currentSnapshot.bvid,
         aid: currentSnapshot.aid,
         cid: currentSnapshot.cid,
-        title: currentSnapshot.title,
         ccDom: getBilibiliPlayerSubtitleUiState()
       });
 
@@ -1072,7 +1086,7 @@
     const epoch = subtitleEpoch;
     if (!currentVideoKey || !currentSnapshot || !slices.length) return;
     const sourceSig = getActiveSourceSignature();
-    const transSig = Config.getTranslateCacheSignature(settings, currentSnapshot.title);
+    const transSig = Config.getTranslateCacheSignature(settings, currentSnapshot.title, currentSnapshot);
 
     for (const s of slices) {
       const trKey = Cache.makeTransKey(currentVideoKey, sourceSig, transSig, s.index);
@@ -1145,7 +1159,7 @@
 
     const slice = slices[sliceIndex];
     const sourceSig = getActiveSourceSignature();
-    const transSig = Config.getTranslateCacheSignature(settings, currentSnapshot.title);
+    const transSig = Config.getTranslateCacheSignature(settings, currentSnapshot.title, currentSnapshot);
     const asrKey = Cache.makeAsrKey(currentVideoKey, sourceSig, sliceIndex);
     const transKey = Cache.makeTransKey(currentVideoKey, sourceSig, transSig, sliceIndex);
 
@@ -1216,15 +1230,12 @@
               throw new Error((asrResp && asrResp.error) || '百炼 ASR 识别失败');
             }
 
-            // Midpoint ownership rule: keeps complete sentences without boundary chops or duplicates!
+            // Independent ASR runs can place the same midpoint on opposite sides
+            // of a cut. Retain crossing cues and deduplicate after merging slices.
             refreshOverlayBilling();
-            rawCues = (asrResp.sentences || []).filter((c) => {
-              const mid = (c.start + c.end) / 2;
-              if (slice.isLast) {
-                return mid >= slice.nomStart && mid <= slice.nomEnd + 2;
-              }
-              return mid >= slice.nomStart && mid < slice.nomEnd;
-            });
+            rawCues = (asrResp.sentences || []).filter(c =>
+              c.end > slice.nomStart && c.start < slice.nomEnd + (slice.isLast ? 2 : 0)
+            );
           }
 
           await Cache.putAsrSlice({
@@ -1268,11 +1279,22 @@
       // Provide previous slice's tail translated lines as context if available
       let initialContext = [];
       const prevState = sliceStates.get(sliceIndex - 1);
-      if (prevState && prevState.status === 'ready' && Array.isArray(prevState.cues)) {
+      if (Array.isArray(prevState?.cues)) {
         const ctxN = Math.max(0, Number(settings.contextLines ?? 2));
         if (ctxN > 0) initialContext = prevState.cues.slice(-ctxN);
       }
 
+      // Reuse a neighbour's exact crossing line even when ASR timestamps drift.
+      // Keep the current timestamps so retry checkpoints still match this slice.
+      if (!usingOfficial) {
+        const next = sliceStates.get(sliceIndex + 1);
+        rawCues = rawCues.map(c => {
+          const neighbour = c.start < slice.nomStart ? prevState : c.end > slice.nomEnd ? next : null;
+          const match = neighbour?.cues?.find(other => other.trans && !other.missing &&
+            other.text === c.text && overlapsCue(other, c));
+          return match ? { ...c, trans: match.trans } : c;
+        });
+      }
       const partialKey = transKey + '::partial';
       const partial = await Cache.getTransSlice(partialKey);
       if (!isStillOwner()) return;
@@ -1311,7 +1333,21 @@
         throw new Error((trResp && trResp.error) || '大模型翻译失败');
       }
 
-      const translatedCues = trResp.cues || [];
+      const translatedCues = trResp.cues;
+      if (!Array.isArray(translatedCues) || translatedCues.length !== rawCues.length) {
+        throw new Error('译文行数与原文不一致，请点击切片重试');
+      }
+      const missing = translatedCues.filter(c => c.missing).length;
+      if (missing) {
+        // Keep the checkpoint for manual retry, never publish an incomplete cache hit.
+        sliceStates.set(sliceIndex, {
+          status: 'error', cues: translatedCues, error: `${missing} 行未译，点击该切片重试`
+        });
+        rebuildMergedCues();
+        updateUiStatus();
+        refreshOverlayBilling();
+        return;
+      }
       sliceStates.set(sliceIndex, { status: 'ready', cues: translatedCues });
       const saved = await Cache.putTransSlice({
         key: transKey,
@@ -1330,8 +1366,8 @@
     } catch (err) {
       if (!isStillOwner()) return;
       const errMsg = err && err.message ? err.message : String(err);
-      console.error(`[BiliQwen] 切片 ${sliceIndex} 处理失败:`, err);
-      sliceStates.set(sliceIndex, { status: 'error', error: errMsg });
+      diag('SLICE_FAILED', { sliceIndex });
+      sliceStates.set(sliceIndex, { status: 'error', error: errMsg, cues: existing?.cues });
       updateUiStatus(`切片 ${sliceIndex + 1} 失败：${errMsg}`, true);
     } finally {
       checkpoints.delete(myRunToken);
@@ -1495,7 +1531,7 @@
     renderDanmakuSlicesUi();
 
     const slice = targetSlices[sliceIndex];
-    const dmSig = Config.getDanmakuCacheSignature(settings, currentSnapshot.title);
+    const dmSig = Config.getDanmakuCacheSignature(settings, currentSnapshot.title, currentSnapshot);
     const dmKey = Cache.makeDanmakuKey(currentVideoKey, dmSig, sliceIndex);
 
     const recordSliceFailure = (errMsg, { segPending = false } = {}) => {
@@ -1537,8 +1573,7 @@
       diag('DANMAKU_SLICE_FAILED', {
         sliceIndex,
         attempts,
-        permanent: isFatal || attempts > maxRetries,
-        err: errMsg
+        permanent: isFatal || attempts > maxRetries
       });
     };
 
@@ -1624,7 +1659,7 @@
       let subCtx = Array.isArray(subtitleContextOverride) ? subtitleContextOverride : null;
       if (!subCtx) {
         const st = sliceStates.get(sliceIndex);
-        if (st && st.status === 'ready' && Array.isArray(st.cues)) {
+        if (Array.isArray(st?.cues)) {
           subCtx = st.cues;
         } else if (Array.isArray(officialSourceCues) && officialSourceCues.length > 0) {
           subCtx = officialSourceCues.filter((c) => c.end >= slice.nomStart && c.start <= slice.nomEnd);
@@ -1755,8 +1790,7 @@
           translated: `${translatedCount}/${activeLlmItems.length}`,
           highLike: highLikeItems.length,
           batches: `${okBatches}/${batches.length}`,
-          elapsedMs,
-          model: tCfg.model
+          elapsedMs
         });
       } else if (okBatches > 0 && !lastErrMsg && !allSegsLoaded && !hasSignificantDrop) {
         // Slice crossed a 6-minute seg.so boundary (e.g. 360s): first half is translated now,
@@ -1797,8 +1831,7 @@
           sliceIndex,
           translated: `${translatedCount}/${activeLlmItems.length}`,
           batches: `${okBatches}/${batches.length}`,
-          willRetry,
-          err: reason
+          willRetry
         });
       } else {
         recordSliceFailure(lastErrMsg || '弹幕翻译失败');
@@ -1807,7 +1840,6 @@
       if (!canRunDanmaku(generation)) return;
       const errMsg = (err && err.message) || String(err);
       recordSliceFailure(errMsg);
-      console.warn(`[BiliQwen] 弹幕切片 ${sliceIndex} 翻译失败:`, err);
     } finally {
       if (generation === danmakuGeneration) danmakuManager.inflightSlices.delete(sliceIndex);
     }
@@ -1853,12 +1885,11 @@
         danmakuManager.applyTranslations(resp.dict);
         refreshOverlayBilling();
         diag('DANMAKU_HIGHLIKE_RESCUE', {
-          count: Object.keys(resp.dict).length,
-          sample: batch[0] ? batch[0].text.slice(0, 20) : ''
+          count: Object.keys(resp.dict).length
         });
         // Merge rescued high-like items into existing slice cache if present so future replays are 0-token hits
         const dmSlices = getEffectiveDanmakuSlices();
-        const dmSig = Config.getDanmakuCacheSignature(settings, currentSnapshot.title);
+        const dmSig = Config.getDanmakuCacheSignature(settings, currentSnapshot.title, currentSnapshot);
         const touchedSlices = new Set();
         for (const it of batch) {
           for (const s of dmSlices) {
@@ -1970,7 +2001,8 @@
     // Lazy prefetch: ONLY fetch the next slice when approaching the end of current slice!
     const leadSec = Math.max(0, Math.min(120, Number(settings.prefetchLeadSeconds ?? 15)));
     const remaining = curSlice.nomEnd - t;
-    if (leadSec > 0 && remaining <= leadSec && !videoEl?.paused && curSt?.status === 'ready' && idx + 1 < slices.length) {
+    if (leadSec > 0 && remaining <= leadSec && !videoEl?.paused &&
+        (curSt?.status === 'ready' || curSt?.cues?.length) && idx + 1 < slices.length) {
       const nextSt = sliceStates.get(idx + 1);
       if (!nextSt || nextSt.status === 'idle') {
         ensureSliceReady(idx + 1);
@@ -2056,6 +2088,8 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
+    const missing = mergedCues.filter(c => c.missing).length;
+    if (missing && mode !== 'orig_only') updateUiStatus(`已导出生成的字幕，其中 ${missing} 行未译，仅保留原文`, true);
   }
 
   function maybeAutoStart() {
@@ -2068,7 +2102,12 @@
     }
   }
 
+  function episodePath() {
+    return window.location.pathname.match(/\/(bangumi\/play\/(ep|ss)\d+)/i);
+  }
+
   function extractLiveBvidFromLocation() {
+    if (episodePath()) return '';
     const m = window.location.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/i);
     if (m) return m[1];
     const qBv = new URLSearchParams(window.location.search).get('bvid');
@@ -2077,6 +2116,7 @@
   }
 
   function extractLiveAidFromLocation() {
+    if (episodePath()) return 0;
     const m = window.location.pathname.match(/\/video\/av(\d+)/i);
     if (m) return Number(m[1]) || 0;
     const qs = new URLSearchParams(window.location.search);
@@ -2086,14 +2126,17 @@
 
   function getRouteKeyFromLocation() {
     const qs = new URLSearchParams(window.location.search);
-    const p = qs.get('p') || '1';
+    const p = Math.max(1, Number(qs.get('p')) || 1);
     const qCid = Number(qs.get('cid')) || 0;
+    const suffix = `::p=${p}${qCid ? `::c=${qCid}` : ''}`;
+    const episode = episodePath();
+    if (episode) {
+      const epId = episode[2].toLowerCase() === 'ss' && Number(qs.get('ep_id') || qs.get('epid'));
+      return episode[1].toLowerCase() + (epId ? `::ep=${epId}` : '') + suffix;
+    }
     const bv = extractLiveBvidFromLocation();
-    if (bv) return `${bv.toLowerCase()}::p=${p}${qCid ? `::c=${qCid}` : ''}`;
     const aid = extractLiveAidFromLocation();
-    if (aid) return `av${aid}::p=${p}${qCid ? `::c=${qCid}` : ''}`;
-    const m = window.location.pathname.match(/\/(bangumi\/play\/(?:ep|ss)\d+)/i);
-    return `${m ? m[1].toLowerCase() : window.location.pathname.toLowerCase()}::p=${p}${qCid ? `::c=${qCid}` : ''}`;
+    return (bv ? bv.toLowerCase() : aid ? `av${aid}` : window.location.pathname.toLowerCase()) + suffix;
   }
 
   function clearSpaTimers() {
@@ -2131,7 +2174,7 @@
     resolvePlayUrlWaiters();
 
     danmakuManager.resetForVideo(newCid);
-    danmakuManager.mount(overlay.hostEl, settings);
+    danmakuManager.mount(overlay.hostEl, settings, currentSnapshot);
     lastDmRenderedSliceIdx = -1;
     overlay.renderCue(null);
     refreshOfficialBanner();
@@ -2186,7 +2229,7 @@
     if (nextRoute === lastRouteKey) return;
     lastRouteKey = nextRoute;
     spaSwitchedAtMs = Date.now();
-    diag('SPA_NAV', { nextRoute, href: window.location.href });
+    diag('SPA_NAV');
 
     // Immediately clear old video's subtitles & danmaku!
     currentSnapshot = null;
@@ -2227,7 +2270,7 @@
   }
 
   function handleSnapshotUpdate(snap) {
-    if (!snap || extensionInvalidated) return;
+    if (!snap || extensionInvalidated || (snap.routeKey && snap.routeKey !== getRouteKeyFromLocation())) return;
 
     // 1. Reject stale snapshots belonging to a previous/different video URL!
     const liveBvid = extractLiveBvidFromLocation();
@@ -2296,7 +2339,7 @@
       // Same video received updated audioStreams or official subtitles
       if (danmakuManager.cid !== Number(snap.cid)) {
         danmakuManager.resetForVideo(snap.cid);
-        danmakuManager.mount(overlay.hostEl, settings);
+        danmakuManager.mount(overlay.hostEl, settings, currentSnapshot);
         if (settings.danmakuEnabled) scheduleDanmakuForCurrentTime();
       }
       if (
@@ -2372,7 +2415,7 @@
     const tryMount = async () => {
       const mounted = overlay.mount(settings);
       if (mounted) {
-        danmakuManager.mount(overlay.hostEl, settings);
+        danmakuManager.mount(overlay.hostEl, settings, currentSnapshot);
         refreshOverlayBilling();
         bindVideoElement();
         const snap = await requestPageInfo();
@@ -2388,7 +2431,7 @@
       if (extensionInvalidated) return;
       try {
         overlay.mount(settings);
-        danmakuManager.mount(overlay.hostEl, settings);
+        danmakuManager.mount(overlay.hostEl, settings, currentSnapshot);
         bindVideoElement();
 
         const curRoute = getRouteKeyFromLocation();
