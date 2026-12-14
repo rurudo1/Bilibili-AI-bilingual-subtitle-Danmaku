@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "BiliQwen AI 双语字幕",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "纯 Chrome MV3 扩展：优先免费复用 B 站自带字幕，无字幕视频利用阿里云百炼千问 ASR 按需动态切片识别，结合大模型翻译双语字幕与 AI 双语精选弹幕。",
   "permissions": [
     "storage",

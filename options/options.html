@@ -153,22 +153,28 @@
             </label>
 
             <label class="field">
-              <span>思考深度 (reasoning_effort · Gemini 4 务必选 low，否则默认 high 极贵)</span>
+              <span>思考深度 (reasoning_effort)</span>
               <select id="translateReasoningEffort">
-                <option value="">不传（使用模型默认）</option>
-                <option value="low">low（Gemini 4 强烈推荐·省 50%+ 思考费）</option>
-                <option value="minimal">minimal（近乎关闭思考·适合 Gemini 3.5/3.6 Flash）</option>
+                <option value="">不指定深度</option>
+                <option value="low">low（低）</option>
+                <option value="minimal">minimal（最低，仅适用于支持的模型）</option>
                 <option value="medium">medium（中等思考）</option>
                 <option value="high">high（深度思考·费用最高）</option>
               </select>
             </label>
           </div>
+          <div class="check-row">
+            <label class="checkbox">
+              <input type="checkbox" id="subtitleDisableThinking" />
+              <span>未指定思考深度时，尝试关闭或降低字幕翻译模型的思考强度。实际支持情况取决于模型和接口。</span>
+            </label>
+          </div>
           <div id="geminiThinkingWarn" class="warn-banner hidden" style="margin-top: 12px; margin-bottom: 0;">
-            ⚠️ 检测到正在使用 Gemini 4 且未设置「思考深度」：Gemini 4 默认启用 <strong>High 思考</strong>（思考 Token 按输出单价 $7.5~$15/1M 计费，费用极高），强烈建议上面选 <strong>low</strong>！
+            当前 Gemini 模型未设置思考深度，可能产生额外思考费用。可尝试选择 <strong>low</strong>。
           </div>
 
           <div class="test-bar">
-            <button type="button" id="btnTestTranslate" class="sec-btn">测试翻译 API 连接</button>
+            <button type="button" id="btnTestTranslate" class="sec-btn">测试翻译 API 连接（消耗额度）</button>
             <span id="translateTestResult" class="test-msg"></span>
           </div>
         </div>
@@ -194,14 +200,14 @@
 
             <label class="field">
               <span>每批翻译字幕行数 (Batch Size)</span>
-              <input type="number" id="batchSize" min="5" max="100" step="5" />
-              <small>推荐 40~60 行（大幅减少请求次数与重复 System Prompt / 思考 Token 消耗）</small>
+              <input type="number" id="batchSize" min="5" max="80" step="1" required />
+              <small>每批 5–80 行。默认 60 行，译文被截断时可适当调小。</small>
             </label>
 
             <label class="field">
               <span>上文参考行数 (Context Lines)</span>
               <input type="number" id="contextLines" min="0" max="15" step="1" />
-              <small>带入前一批/前一片末尾 N 行做连贯参考</small>
+              <small>默认带入前 2 行作参考。设为 0 可关闭。</small>
             </label>
 
             <label class="field">
@@ -211,6 +217,9 @@
             </label>
           </div>
 
+          <div id="legacyBatchHint" class="warn-banner hidden" style="margin-top: 12px;">
+            当前每批 20 行，与旧版默认值相同。调整到 60 行可减少重复发送的提示词。更改批量或模板后，旧译文缓存可能失效。
+          </div>
           <div class="check-row" style="margin-top: 10px;">
             <label class="checkbox">
               <input type="checkbox" id="onlyMatchedGlossary" />
@@ -258,7 +267,7 @@
           <div class="check-row" style="margin-top: 0; margin-bottom: 12px;">
             <label class="checkbox">
               <input type="checkbox" id="danmakuEnabled" />
-              <span>启用 AI 双语精选弹幕（可在播放器右上角面板随时开关）</span>
+              <span>启用 AI 双语精选弹幕。弹幕翻译独立消耗额度，关闭 AI 字幕后仍可运行。</span>
             </label>
             <label class="checkbox">
               <input type="checkbox" id="danmakuUseStaticDict" />
@@ -278,9 +287,9 @@
             </label>
 
             <label class="field">
-              <span>每秒精选弹幕上限</span>
+              <span>普通弹幕平均每秒上限</span>
               <input type="number" id="danmakuMaxPerSec" min="0.2" max="5" step="0.1" />
-              <small>推荐 0.5 ~ 1.0 条/秒，防止画面糊死且大幅省 Token</small>
+              <small>高赞弹幕单独处理，不受普通弹幕上限约束。</small>
             </label>
 
             <label class="field">
@@ -291,8 +300,8 @@
 
             <label class="field">
               <span>每批翻译弹幕条数</span>
-              <input type="number" id="danmakuBatchSize" min="10" max="120" step="10" />
-              <small>推荐 70~100 条/批，减少请求次数与思考开销</small>
+              <input type="number" id="danmakuBatchSize" min="10" max="120" step="1" required />
+              <small>常规批次 10–120 条，默认 80 条。高赞弹幕可能单独补译。</small>
             </label>
 
             <label class="field">
@@ -327,7 +336,7 @@
           </div>
 
           <div class="test-bar">
-            <button type="button" id="btnTestDanmaku" class="sec-btn">测试弹幕翻译连接</button>
+            <button type="button" id="btnTestDanmaku" class="sec-btn">测试弹幕翻译连接（消耗额度）</button>
             <span id="danmakuEffectiveHint" class="test-msg"></span>
           </div>
           <div id="danmakuTestResult" class="test-msg" style="margin-top: 6px;"></div>
@@ -455,14 +464,14 @@
 
             <label class="field">
               <span>提前预加载阈值（秒）</span>
-              <input type="number" id="prefetchLeadSeconds" min="15" max="120" step="5" />
-              <small>当当前片剩余时间 ≤ 该值时，后台自动触发下一片 ASR + 翻译</small>
+              <input type="number" id="prefetchLeadSeconds" min="0" max="120" step="1" required />
+              <small>默认提前 15 秒处理下一片。设为 0 可关闭预加载，换片时可能需要等待。</small>
             </label>
 
             <label class="field">
               <span>切片边界安全重叠（秒）</span>
               <input type="number" id="sliceOverlapSeconds" min="0" max="6" step="0.5" />
-              <small>推荐 2.5 秒：避免切点把一句话劈成两半，插件自动按句子中点去重</small>
+              <small>默认 2.5 秒，可减少断句。设为 0 可关闭音频重叠。</small>
             </label>
 
             <label class="field">
@@ -475,11 +484,15 @@
           <div class="check-row" style="margin-top: 12px;">
             <label class="checkbox">
               <input type="checkbox" id="preferOfficialSubtitles" />
-              <span>视频有 B 站自带字幕时，优先免费复用自带字幕跳过千问 ASR（仍按切片懒加载翻译，省费且关键词更准）</span>
+              <span>优先复用 B 站自带字幕，免语音识别费用。翻译按所选模型计费。</span>
             </label>
             <label class="checkbox">
               <input type="checkbox" id="useBilibiliAiSubtitles" />
-              <span>同时允许复用 B 站自带 AI 自动字幕（如 ai-zh；取消勾选则仅复用 UP 主手打字幕，AI 字幕改走千问 ASR）</span>
+              <span>同时允许复用 B 站 AI 自动字幕（如 ai-zh）</span>
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="allowAsrFallback" />
+              <span>允许自动使用千问 ASR（可能收费）。关闭后只复用 B 站字幕，除非在播放器内手动切换到 ASR。</span>
             </label>
             <label class="checkbox">
               <input type="checkbox" id="autoStartWhenNoSubtitle" />
@@ -492,7 +505,7 @@
       <!-- TAB 4.5: Monthly Billing -->
       <section class="tab-panel" id="tab-billing">
         <h2>本月 API 消耗与美元账单统计</h2>
-        <p class="desc">实时读取大模型 API 返回的真实 usage（已自动将 Gemini 思考 token 计入输出费用），按自然月自动滚动统计。结果仅供参考，实际扣费请以 AI Studio / 阿里云控制台为准。</p>
+        <p class="desc">按自然月汇总本地用量。接口未返回用量时，根据文本估算 Token。模型单价、缓存折扣与思考费用可能有差异，实际扣费以服务商账单为准。</p>
 
         <div class="card">
           <div class="card-head">
@@ -505,7 +518,7 @@
 
           <div class="kpi-grid">
             <div class="kpi-box">
-              <span class="kpi-label">本月预估翻译花费</span>
+              <span class="kpi-label">本月预估总花费</span>
               <strong id="kpiTotalUsd" class="kpi-val">$0.000</strong>
             </div>
             <div class="kpi-box">
@@ -519,6 +532,7 @@
             <div class="kpi-box">
               <span class="kpi-label">千问 ASR 识别总时长</span>
               <strong id="kpiAsrMin" class="kpi-val">0.0 分钟</strong>
+              <span id="kpiAsrCost" class="kpi-label"></span>
             </div>
           </div>
 
@@ -530,13 +544,17 @@
             <div class="billing-bar-bg">
               <div id="billingBarFill" class="billing-bar-fill" style="width: 0%"></div>
             </div>
+            <span id="billingReserved" class="kpi-label hidden"></span>
+          </div>
+          <div id="billingAsrNotice" class="warn-banner hidden">
+            部分或全部语音识别时长缺少单价，对应费用未计入美元预算。可设置 ASR 单价或单独限制识别时长。
           </div>
         </div>
 
         <div class="card">
-          <h3>按模型分项明细</h3>
+          <h3>按翻译模型分项明细</h3>
           <div id="billingUnpricedNotice" class="warn-banner hidden">
-            检测到部分已调用模型未收录在内置美元价目表中，请在下方「覆盖输入/输出单价」填写该模型单价并保存，本月账单将自动重新计算。
+            部分翻译模型缺少单价，其费用未计入美元预算。请核对服务商账单。
           </div>
           <table class="glossary-table">
             <thead>
@@ -560,25 +578,35 @@
           <div class="grid-3">
             <label class="field">
               <span>每月预算上限 (USD)</span>
-              <input type="number" id="monthlyBudgetUsd" min="1" max="1000" step="1" />
-              <small>默认 $10，配合下方熔断开关可防止意外超支</small>
+              <input type="number" id="monthlyBudgetUsd" min="0.1" step="any" required />
+              <small>默认 $10。按本地估算限制请求，实际扣费可能超过预算。</small>
             </label>
 
             <label class="field">
               <span>覆盖输入单价 ($ / 1M tokens)</span>
-              <input type="number" id="customPriceInputPerM" min="0" step="0.01" placeholder="留空使用内置价目表" />
-              <small>内置已含 Gemini 4 Neon ($3/$15)、Hydrogen ($1.5/$7.5)、Qwen、DeepSeek、GPT 等</small>
+              <input type="number" id="customPriceInputPerM" min="0" step="any" placeholder="留空使用内置价目表" />
+              <small>同时填写输入和输出单价后，将按同一组单价重算本月所有翻译模型的费用。</small>
             </label>
 
             <label class="field">
               <span>覆盖输出单价 ($ / 1M tokens)</span>
-              <input type="number" id="customPriceOutputPerM" min="0" step="0.01" placeholder="留空使用内置价目表" />
+              <input type="number" id="customPriceOutputPerM" min="0" step="any" placeholder="留空使用内置价目表" />
+            </label>
+            <label class="field">
+              <span>ASR 估算单价（美元 / 音频小时）</span>
+              <input type="number" id="asrUsdPerHour" min="0" step="any" placeholder="留空只统计时长" />
+              <small>按服务商账单折算后，可重算本月 ASR 费用。留空时只统计新增时长。</small>
+            </label>
+            <label class="field">
+              <span>每月 ASR 时长上限（分钟）</span>
+              <input type="number" id="asrMonthlyMinutesLimit" min="0" step="any" required />
+              <small>设为 0 表示不限时长。此上限与美元预算分开生效。</small>
             </label>
           </div>
           <div class="check-row" style="margin-top: 12px;">
             <label class="checkbox">
               <input type="checkbox" id="enforceBudgetLimit" />
-              <span>达到月度预算上限时自动熔断暂停翻译请求（强烈建议开启，防止意外扣超）</span>
+              <span>达到本地月度预算时暂停新的翻译和语音识别请求。未定价的模型仍可调用，其费用不会计入预算。</span>
             </label>
           </div>
         </div>

@@ -171,13 +171,12 @@ export function extractTokenCounts(usage, fallbackInputText = '', fallbackOutput
       Number(usage.reasoning_tokens) ||
       0;
 
-    // Ensure Gemini thinking tokens are ALWAYS counted in billable output tokens:
-    // - If total_tokens includes thinking tokens beyond prompt+completion, `totalTokens - promptTokens` captures them.
-    // - If native `thoughtsTokenCount` is present separately, `rawCompletion + thoughtsTokens` captures them.
-    // - OpenAI `completion_tokens` already includes `reasoning_tokens`, so we take max with `reasoningDetails` rather than double-adding.
+    // Some relays include thoughts in completion_tokens and expose the same count separately.
+    // Trust an explicit total when available. Native Gemini splits candidates and thoughts.
+    const hasCompletion = usage.completion_tokens != null || usage.output_tokens != null;
     outputTokens = Math.max(
       rawCompletion,
-      rawCompletion + thoughtsTokens,
+      hasCompletion && totalTokens > promptTokens ? thoughtsTokens : rawCompletion + thoughtsTokens,
       reasoningDetails,
       totalTokens > promptTokens ? totalTokens - promptTokens : 0
     );
@@ -203,14 +202,15 @@ export function calculateCostUsd(
   const price = resolveModelPricing(modelName, settings, fallbackModelName);
   const totalIn = Math.max(0, Number(promptTokens) || 0);
   const cached = Math.min(totalIn, Math.max(0, Number(cachedTokens) || 0));
-  const uncached = totalIn - cached;
-  // Implicit cached tokens are ~5%-10% of input price on Gemini 4 / modern APIs; use 10% conservatively
-  const inCost = (uncached / 1_000_000) * price.input + (cached / 1_000_000) * (price.input * 0.1);
+  // Cache discounts vary by provider. Budget at the configured input rate unless a
+  // provider-specific cache price is known, and keep cache hits visible separately.
+  const inCost = (totalIn / 1_000_000) * price.input;
   const outCost = (Math.max(0, Number(billableOutputTokens) || 0) / 1_000_000) * price.output;
   return {
     usd: inCost + outCost,
     inCost,
     outCost,
+    cachedTokens: cached,
     price
   };
 }
@@ -224,6 +224,9 @@ function emptyMonthRecord(monthKey) {
     totalRequests: 0,
     asrSeconds: 0,
     asrRequests: 0,
+    asrPricedSeconds: 0,
+    asrUsd: 0,
+    hasUnpricedAsr: false,
     hasEstimatedTokens: false,
     hasUnpricedModels: false,
     byModel: {}
@@ -231,10 +234,61 @@ function emptyMonthRecord(monthKey) {
 }
 
 let writeChain = Promise.resolve();
+// Shared by every tab in the MV3 service worker. Active requests own reservations
+// only for their lifetime. Failed/aborted attempts leave no persisted phantom cost.
+const reservations = new Set();
 
 function serializeWrite(fn) {
   writeChain = writeChain.then(fn, fn);
   return writeChain;
+}
+
+function asrCostUsd(seconds, settings) {
+  const rate = parseOptionalPrice(settings?.asrUsdPerHour);
+  return Number.isFinite(rate) ? seconds * rate / 3600 : null;
+}
+
+// Check and hold in the same serialized queue used to commit actual usage.
+// Payment may differ from these local estimates (provider tokenization, discounts,
+// unsupported model aliases or an interrupted response).
+function reserveBudget(settings, usd, asrSeconds = 0) {
+  const checkUsd = settings.enforceBudgetLimit !== false;
+  const minuteLimit = Number(settings.asrMonthlyMinutesLimit) || 0;
+  if (!checkUsd && !(asrSeconds > 0 && minuteLimit > 0)) return Promise.resolve(() => {});
+  return serializeWrite(async () => {
+    const month = getCurrentMonthKey();
+    const usage = await getMonthlyUsage(month, settings);
+    const limit = Math.max(0.1, Number(settings.monthlyBudgetUsd) || 10);
+    const used = usage.totalUsd + usage.reservedUsd;
+    if (checkUsd && (used >= limit || used + usd > limit + 1e-10)) {
+      throw new Error(
+        `预计将达到或超过本月预算上限 ($${limit.toFixed(2)})，已用及预留 $${used.toFixed(4)}，本次预估 $${usd.toFixed(4)}`
+      );
+    }
+    if (asrSeconds > 0 && minuteLimit > 0 &&
+        usage.asrSeconds + usage.reservedAsrSeconds + asrSeconds > minuteLimit * 60 + 1e-8) {
+      throw new Error(`本次识别将超过本月 ASR 时长预算上限（${minuteLimit} 分钟）`);
+    }
+    const hold = { month, usd, asrSeconds };
+    reservations.add(hold);
+    return () => { reservations.delete(hold); };
+  });
+}
+
+export async function reserveLlmBudget({ settings = {}, model, messages, maxOutputTokens }) {
+  const input = estimateTextTokens(JSON.stringify(messages || []));
+  // A caller-supplied output ceiling gives a better bound. Without one, allow
+  // room for language expansion and the JSON wrapper in short translations.
+  const limit = Number(maxOutputTokens);
+  const output = Number.isFinite(limit) && limit > 0 ? limit : Math.max(256, Math.ceil(input * 1.5));
+  const { usd } = calculateCostUsd(input, output, model, settings);
+  return reserveBudget(settings, usd);
+}
+
+export async function reserveAsrBudget({ settings = {}, durationSeconds }) {
+  const seconds = Number(durationSeconds);
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new Error('无法确定音频时长，已暂停 ASR 请求');
+  return reserveBudget(settings, asrCostUsd(seconds, settings) ?? 0, seconds);
 }
 
 /**
@@ -247,7 +301,11 @@ export function enrichUsageWithPricing(rawRec, settings) {
   const rec = Object.assign(emptyMonthRecord(rawRec.month || getCurrentMonthKey()), rawRec || {});
   const byModel = {};
   const customActive = hasCustomPricing(settings);
-  let totalUsd = 0;
+  const priorLlmUsd = Math.max(0, rec.totalUsd - rec.asrUsd);
+  const pricedAsr = asrCostUsd(rec.asrSeconds, settings);
+  rec.hasUnpricedAsr = pricedAsr === null && rec.asrSeconds > rec.asrPricedSeconds;
+  rec.asrUsd = Number((pricedAsr ?? rec.asrUsd).toFixed(6));
+  let totalUsd = rec.asrUsd;
   let hasUnpricedModels = false;
 
   for (const [modelKey, info] of Object.entries(rec.byModel || {})) {
@@ -273,12 +331,13 @@ export function enrichUsageWithPricing(rawRec, settings) {
       effectiveUsd = Number(calc.usd.toFixed(6));
     }
 
-    if (!calc.price.known && (m.promptTokens > 0 || m.outputTokens > 0) && effectiveUsd === 0) {
+    if (!calc.price.known && (m.promptTokens > 0 || m.outputTokens > 0) &&
+        (effectiveUsd === 0 || m.hasUnpricedRequests)) {
       hasUnpricedModels = true;
     }
 
     m.usd = effectiveUsd;
-    m.priceKnown = calc.price.known || effectiveUsd > 0;
+    m.priceKnown = calc.price.known || (effectiveUsd > 0 && !m.hasUnpricedRequests);
     m.priceInput = calc.price.input;
     m.priceOutput = calc.price.output;
     byModel[modelKey] = m;
@@ -286,6 +345,8 @@ export function enrichUsageWithPricing(rawRec, settings) {
   }
 
   rec.byModel = byModel;
+  // Honor an existing monthly total even if its model breakdown is incomplete.
+  if (!customActive || !Object.keys(byModel).length) totalUsd = Math.max(totalUsd, rec.asrUsd + priorLlmUsd);
   rec.totalUsd = Number(totalUsd.toFixed(6));
   rec.hasUnpricedModels = hasUnpricedModels;
   return rec;
@@ -295,7 +356,15 @@ export async function getMonthlyUsage(monthKey = getCurrentMonthKey(), settings 
   const data = await chrome.storage.local.get(STORAGE_KEY);
   const all = (data && data[STORAGE_KEY]) || {};
   const raw = all[monthKey] || emptyMonthRecord(monthKey);
-  return enrichUsageWithPricing(raw, settings);
+  const usage = enrichUsageWithPricing(raw, settings);
+  usage.reservedUsd = 0;
+  usage.reservedAsrSeconds = 0;
+  for (const hold of reservations) {
+    if (hold.month !== monthKey) continue;
+    usage.reservedUsd += hold.usd;
+    usage.reservedAsrSeconds += hold.asrSeconds;
+  }
+  return usage;
 }
 
 export function recordLlmUsage({
@@ -316,7 +385,7 @@ export function recordLlmUsage({
   if (promptTokens <= 0 && outputTokens <= 0) return Promise.resolve();
 
   const modelKey = String(model || responseModel || 'unknown').trim() || 'unknown';
-  const { usd } = calculateCostUsd(promptTokens, outputTokens, modelKey, settings, responseModel, cachedTokens);
+  const { usd, price } = calculateCostUsd(promptTokens, outputTokens, modelKey, settings, responseModel, cachedTokens);
   const monthKey = getCurrentMonthKey();
 
   return serializeWrite(async () => {
@@ -346,11 +415,19 @@ export function recordLlmUsage({
       rec.byModel[modelKey] || {}
     );
     m.promptTokens += promptTokens;
+    m.cachedTokens = (m.cachedTokens || 0) + cachedTokens;
     m.outputTokens += outputTokens;
     m.requests += 1;
-    if (kind === 'danmaku') m.danmakuRequests += 1;
-    else m.subtitleRequests += 1;
+    const category = kind === 'danmaku' ? 'danmaku' : 'subtitle';
+    m[`${category}Requests`] += 1;
+    // Older versions did not split tokens by category. Never attribute those
+    // historical totals to either source without supporting usage records.
+    const detail = m[category] || { promptTokens: 0, outputTokens: 0 };
+    detail.promptTokens += promptTokens;
+    detail.outputTokens += outputTokens;
+    m[category] = detail;
     m.usd = Number((m.usd + usd).toFixed(6));
+    if (!price.known) m.hasUnpricedRequests = true;
     if (estimatedTokens) m.estimatedTokens = true;
     rec.byModel[modelKey] = m;
 
@@ -360,7 +437,7 @@ export function recordLlmUsage({
   });
 }
 
-export function recordAsrUsage({ durationSeconds }) {
+export function recordAsrUsage({ durationSeconds, settings }) {
   const dur = Math.max(0, Number(durationSeconds) || 0);
   const monthKey = getCurrentMonthKey();
   return serializeWrite(async () => {
@@ -369,8 +446,14 @@ export function recordAsrUsage({ durationSeconds }) {
     const rec = all[monthKey]
       ? Object.assign(emptyMonthRecord(monthKey), all[monthKey])
       : emptyMonthRecord(monthKey);
-    rec.asrSeconds = Number((rec.asrSeconds + dur).toFixed(1));
+    rec.asrSeconds += dur;
     rec.asrRequests += 1;
+    const asrUsd = asrCostUsd(rec.asrSeconds, settings);
+    if (asrUsd !== null) {
+      rec.totalUsd = Number((rec.totalUsd - rec.asrUsd + asrUsd).toFixed(6));
+      rec.asrUsd = asrUsd;
+      rec.asrPricedSeconds = rec.asrSeconds;
+    }
     all[monthKey] = rec;
     await chrome.storage.local.set({ [STORAGE_KEY]: all });
     return rec;

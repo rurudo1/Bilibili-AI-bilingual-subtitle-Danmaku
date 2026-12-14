@@ -188,8 +188,8 @@
         { v: 'bilingual_trans_top', t: '双语（译文在上）' },
         { v: 'bilingual_orig_top', t: '双语（原文在上）' },
         { v: 'trans_only', t: '仅显示译文' },
-        { v: 'orig_only', t: '仅显示原文' },
-        { v: 'hidden', t: '隐藏字幕' }
+        { v: 'orig_only', t: '仅原文（停翻译）' },
+        { v: 'hidden', t: '隐藏并暂停字幕' }
       ];
       for (const m of modes) {
         const opt = document.createElement('option');
@@ -425,7 +425,7 @@
       } else if (info.usableOfficial === false) {
         span.textContent = `本片仅有${trackName}（按设置跳过，改用千问ASR）`;
       } else {
-        span.textContent = `检测到 B 站${trackName}，开启后将免费直接翻译`;
+        span.textContent = `检测到 B 站${trackName}，免语音识别费用，翻译按所选模型计费`;
       }
 
       const btn = document.createElement('button');
@@ -462,7 +462,7 @@
       const budget = Math.max(0.1, Number(budgetUsd) || 10);
       const asrMin = usage ? ((usage.asrSeconds || 0) / 60).toFixed(1) : '0.0';
       const reqCount = usage ? Number(usage.totalRequests) || 0 : 0;
-      const hasUnpriced = Boolean(usage && usage.hasUnpricedModels);
+      const hasUnpriced = Boolean(usage?.hasUnpricedModels || usage?.hasUnpricedAsr);
       const color =
         hasUnpriced && usd === 0
           ? '#fbbf24'
@@ -474,7 +474,7 @@
 
       this.billingFootEl.innerHTML = '';
       const left = document.createElement('span');
-      left.textContent = `本月预估 · ASR ${asrMin}m`;
+      left.textContent = `本月预估 · ASR ${asrMin}m${usage?.hasUnpricedAsr ? '（未定价）' : ''}`;
       if (reqCount > 0) {
         left.title = `本月已记录 ${reqCount} 次翻译请求（入 ${(usage.totalPromptTokens || 0).toLocaleString()} / 出 ${(usage.totalOutputTokens || 0).toLocaleString()} tokens）`;
       }
@@ -497,10 +497,10 @@
       const right = document.createElement('strong');
       right.style.color = color;
       if (hasUnpriced && usd === 0) {
-        right.textContent = `${reqCount}次 · 未定单价`;
-        right.title = '当前模型未在内置价目表中，请到「⚙ 设置 → 本月账单统计」填写自定义单价';
+        right.textContent = '费用未定价';
+        right.title = '请到「⚙ 设置 → 本月账单统计」核对翻译与语音识别单价';
       } else {
-        right.textContent = `${this.formatUsdCompact(usd)} / $${budget.toFixed(0)}`;
+        right.textContent = `${this.formatUsdCompact(usd)} / $${budget.toFixed(2)}`;
       }
 
       rightWrap.appendChild(diagBtn);

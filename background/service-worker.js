@@ -6,7 +6,7 @@ import {
   testTranslateConnection,
   testDanmakuConnection
 } from './translator.js';
-import { getMonthlyUsage, recordAsrUsage, resetMonthlyUsage } from './usage-tracker.js';
+import { getMonthlyUsage, recordAsrUsage, resetMonthlyUsage, reserveAsrBudget } from './usage-tracker.js';
 
 const DNR_RULE_ID_BILIBILI_CDN = 1001;
 const activeControllers = new Map(); // jobKey -> AbortController
@@ -96,6 +96,15 @@ function createAbortController(jobKey) {
   return controller;
 }
 
+// A closed tab cannot consume more batches or poll an abandoned ASR job.
+chrome.tabs?.onRemoved?.addListener((tabId) => {
+  for (const [key, controller] of activeControllers) {
+    if (!key.startsWith(`tab_${tabId}:`)) continue;
+    controller.abort();
+    activeControllers.delete(key);
+  }
+});
+
 function cleanupController(jobKey, controller) {
   if (jobKey && activeControllers.get(jobKey) === controller) {
     activeControllers.delete(jobKey);
@@ -146,13 +155,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
 
+        case 'CANCEL_DANMAKU_JOBS':
+        case 'CANCEL_SUBTITLE_JOBS':
         case 'CANCEL_VIDEO_JOBS': {
-          const prefix = message.sessionKey ? `${tabPrefix}${message.sessionKey}` : tabPrefix;
+          const prefix = message.sessionKey ? `${tabPrefix}${message.sessionKey}:` : tabPrefix;
           for (const [k, ctrl] of activeControllers.entries()) {
-            if (k.startsWith(prefix)) {
-              ctrl.abort();
-              activeControllers.delete(k);
-            }
+            if (!k.startsWith(prefix)) continue;
+            const [, kind, index] = k.match(/:(tr|asr|dm):([^:]+)$/) || [];
+            if (message.type === 'CANCEL_DANMAKU_JOBS' && kind !== 'dm') continue;
+            if (message.type === 'CANCEL_SUBTITLE_JOBS' && kind === 'dm') continue;
+            if (message.sliceIndex != null && String(message.sliceIndex) !== index) continue;
+            ctrl.abort();
+            activeControllers.delete(k);
           }
           sendResponse({ ok: true });
           return;
@@ -209,8 +223,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'RUN_SLICE_ASR': {
           const jobKey = `${tabPrefix}${message.sessionKey || 'default'}:asr:${message.sliceIndex}`;
           const controller = createAbortController(jobKey);
+          let release;
           try {
             const settings = await getStoredSettings(message.settingsOverride);
+            if (settings.allowAsrFallback === false && !message.forceAsr) {
+              throw new Error('已禁止自动转为付费语音识别');
+            }
+            const durationSeconds = Number(message.wavDurationSec) || 0;
+            release = await reserveAsrBudget({ settings, durationSeconds });
+            controller.signal.throwIfAborted();
             const wavBytes = base64ToUint8Array(message.wavBase64);
             const result = await transcribeWavSlice({
               wavBytes,
@@ -220,12 +241,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               signal: controller.signal
             });
             try {
-              await recordAsrUsage({ durationSeconds: Number(message.wavDurationSec) || 0 });
+              await recordAsrUsage({ durationSeconds, settings });
             } catch (usageErr) {
               console.warn('[BiliQwen] 记录 ASR 用量失败:', usageErr);
             }
             sendResponse({ ok: true, sentences: result.sentences, taskId: result.taskId });
           } finally {
+            release?.();
             cleanupController(jobKey, controller);
           }
           return;
@@ -236,7 +258,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const controller = createAbortController(jobKey);
           try {
             const settings = await getStoredSettings(message.settingsOverride);
+            if (settings.displayMode === 'hidden' || settings.displayMode === 'orig_only') {
+              throw new DOMException('已暂停翻译', 'AbortError');
+            }
+            const completedBatches = message.completedBatches || [];
             const translatedCues = await translateSliceCues({
+              completedBatches,
+              // The tab owns IndexedDB. Persist each paid batch before taking another.
+              onBatchComplete: async (index, cues) => {
+                if (!sender.tab || !message.runToken || controller.signal.aborted) return;
+                const target = sender.documentId ? { documentId: sender.documentId } : { frameId: sender.frameId ?? 0 };
+                try {
+                  const reply = await chrome.tabs.sendMessage(sender.tab.id, {
+                    type: 'SUBTITLE_BATCH_READY', runToken: message.runToken,
+                    sliceIndex: message.sliceIndex, sessionKey: message.sessionKey, index, cues
+                  }, target);
+                  if (reply?.stale) controller.abort();
+                } catch {
+                  // The original document went away. Don't buy the rest of its subtitles.
+                  controller.abort();
+                }
+              },
               cues: message.cues || [],
               initialContext: message.initialContext || [],
               videoMeta: message.videoMeta || {},
@@ -255,6 +297,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const controller = createAbortController(jobKey);
           try {
             const settings = await getStoredSettings(message.settingsOverride);
+            if (!settings.danmakuEnabled) throw new DOMException('弹幕翻译已关闭', 'AbortError');
             const dict = await translateDanmakuSlice({
               items: message.items || [],
               subtitleContext: message.subtitleContext || [],

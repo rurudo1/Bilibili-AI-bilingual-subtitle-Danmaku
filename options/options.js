@@ -3,6 +3,7 @@ import {
   ASR_LANGUAGES,
   ASR_MODELS,
   TRANSLATE_PRESETS,
+  DEFAULT_SETTINGS,
   DEFAULT_SYSTEM_PROMPT,
   DEFAULT_USER_PROMPT,
   DEFAULT_DANMAKU_SYSTEM_PROMPT,
@@ -107,6 +108,10 @@ function syncConditionalVisibility() {
   $('dashscopeCustomUrlWrap').classList.toggle('hidden', $('dashscopeRegion').value !== 'custom');
   $('translateKeyWrap').classList.toggle('hidden', $('translateReuseDashscopeKey').checked);
   $('customLangWrap').classList.toggle('hidden', $('targetLanguage').value !== 'custom');
+  $('subtitleDisableThinking').disabled = Boolean($('translateReasoningEffort').value);
+  $('legacyBatchHint').classList.toggle('hidden', Number($('batchSize').value) !== 20);
+  $('preferOfficialSubtitles').disabled = !$('allowAsrFallback').checked;
+  $('autoStartWhenNoSubtitle').disabled = !$('allowAsrFallback').checked;
   const dmProv = $('danmakuProvider') ? $('danmakuProvider').value : 'follow';
   if ($('danmakuCustomUrlWrap')) $('danmakuCustomUrlWrap').classList.toggle('hidden', dmProv !== 'custom');
   if ($('danmakuCustomKeyWrap')) $('danmakuCustomKeyWrap').classList.toggle('hidden', dmProv !== 'custom');
@@ -136,13 +141,14 @@ function fillFormFromSettings() {
   $('translateModel').value = settings.translateModel || 'qwen-plus';
   $('translateTemperature').value = settings.translateTemperature ?? 0.3;
   $('translateReasoningEffort').value = settings.translateReasoningEffort || '';
+  $('subtitleDisableThinking').checked = settings.subtitleDisableThinking !== false;
 
   $('danmakuEnabled').checked = Boolean(settings.danmakuEnabled);
   $('danmakuUseStaticDict').checked = settings.danmakuUseStaticDict !== false;
   $('danmakuDisplayMode').value = settings.danmakuDisplayMode || 'both';
   $('danmakuMaxPerSec').value = settings.danmakuMaxPerSec ?? 1.5;
   $('danmakuMinWeight').value = settings.danmakuMinWeight ?? 1;
-  $('danmakuBatchSize').value = settings.danmakuBatchSize ?? 80;
+  $('danmakuBatchSize').value = Math.max(10, Math.min(120, Number(settings.danmakuBatchSize) || DEFAULT_SETTINGS.danmakuBatchSize));
   $('danmakuProvider').value = settings.danmakuProvider || 'follow';
   $('danmakuCustomBaseUrl').value = settings.danmakuCustomBaseUrl || '';
   $('danmakuCustomApiKey').value = settings.danmakuCustomApiKey || '';
@@ -159,8 +165,9 @@ function fillFormFromSettings() {
 
   $('targetLanguage').value = settings.targetLanguage || 'ko';
   $('customTargetLanguage').value = settings.customTargetLanguage || '';
-  $('batchSize').value = settings.batchSize || 20;
-  $('contextLines').value = settings.contextLines ?? 4;
+  // Older releases accepted 100 in the form but capped requests at 80.
+  $('batchSize').value = Math.max(5, Math.min(80, Number(settings.batchSize) || DEFAULT_SETTINGS.batchSize));
+  $('contextLines').value = settings.contextLines ?? DEFAULT_SETTINGS.contextLines;
   $('translateConcurrency').value = settings.translateConcurrency || 2;
   $('onlyMatchedGlossary').checked = settings.onlyMatchedGlossary !== false;
   $('systemPrompt').value = settings.systemPrompt || DEFAULT_SYSTEM_PROMPT;
@@ -168,9 +175,10 @@ function fillFormFromSettings() {
 
   $('preferOfficialSubtitles').checked = settings.preferOfficialSubtitles !== false;
   $('useBilibiliAiSubtitles').checked = settings.useBilibiliAiSubtitles !== false;
+  $('allowAsrFallback').checked = settings.allowAsrFallback !== false;
   $('firstSliceSeconds').value = settings.firstSliceSeconds || 75;
   $('sliceSeconds').value = settings.sliceSeconds || 150;
-  $('prefetchLeadSeconds').value = settings.prefetchLeadSeconds || 50;
+  $('prefetchLeadSeconds').value = settings.prefetchLeadSeconds ?? DEFAULT_SETTINGS.prefetchLeadSeconds;
   $('sliceOverlapSeconds').value = settings.sliceOverlapSeconds ?? 2.5;
   $('maxSentenceChars').value = settings.maxSentenceChars || 34;
   $('autoStartWhenNoSubtitle').checked = Boolean(settings.autoStartWhenNoSubtitle);
@@ -178,6 +186,8 @@ function fillFormFromSettings() {
   $('displayMode').value = settings.displayMode || 'bilingual_trans_top';
   $('monthlyBudgetUsd').value = settings.monthlyBudgetUsd ?? 10;
   $('enforceBudgetLimit').checked = settings.enforceBudgetLimit !== false;
+  $('asrUsdPerHour').value = settings.asrUsdPerHour ?? '';
+  $('asrMonthlyMinutesLimit').value = settings.asrMonthlyMinutesLimit ?? 0;
   $('customPriceInputPerM').value = settings.customPriceInputPerM ?? '';
   $('customPriceOutputPerM').value = settings.customPriceOutputPerM ?? '';
   $('fontSizeTrans').value = settings.fontSizeTrans || 24;
@@ -218,6 +228,7 @@ function collectSettingsFromForm() {
       : getDefaultDanmakuStaticText(targetLang);
 
   return mergeSettings({
+    ...settings,
     dashscopeApiKey: $('dashscopeApiKey').value.trim(),
     dashscopeRegion: $('dashscopeRegion').value,
     dashscopeCustomBaseUrl: $('dashscopeCustomBaseUrl').value.trim(),
@@ -234,6 +245,7 @@ function collectSettingsFromForm() {
     translateModel: $('translateModel').value.trim(),
     translateTemperature: Number($('translateTemperature').value),
     translateReasoningEffort: $('translateReasoningEffort').value,
+    subtitleDisableThinking: $('subtitleDisableThinking').checked,
 
     danmakuEnabled: $('danmakuEnabled').checked,
     danmakuUseStaticDict: $('danmakuUseStaticDict').checked,
@@ -252,7 +264,7 @@ function collectSettingsFromForm() {
 
     targetLanguage: targetLang,
     customTargetLanguage: $('customTargetLanguage').value.trim(),
-    batchSize: Number($('batchSize').value) || 20,
+    batchSize: Number($('batchSize').value) || DEFAULT_SETTINGS.batchSize,
     contextLines: Number($('contextLines').value) || 0,
     translateConcurrency: Number($('translateConcurrency').value) || 2,
     onlyMatchedGlossary: $('onlyMatchedGlossary').checked,
@@ -263,9 +275,10 @@ function collectSettingsFromForm() {
 
     preferOfficialSubtitles: $('preferOfficialSubtitles').checked,
     useBilibiliAiSubtitles: $('useBilibiliAiSubtitles').checked,
+    allowAsrFallback: $('allowAsrFallback').checked,
     firstSliceSeconds: Number($('firstSliceSeconds').value) || 75,
     sliceSeconds: Number($('sliceSeconds').value) || 150,
-    prefetchLeadSeconds: Number($('prefetchLeadSeconds').value) || 50,
+    prefetchLeadSeconds: Number($('prefetchLeadSeconds').value),
     sliceOverlapSeconds: Number($('sliceOverlapSeconds').value) || 0,
     maxSentenceChars: Number($('maxSentenceChars').value) || 34,
     autoStartWhenNoSubtitle: $('autoStartWhenNoSubtitle').checked,
@@ -273,6 +286,8 @@ function collectSettingsFromForm() {
     displayMode: $('displayMode').value,
     monthlyBudgetUsd: Number($('monthlyBudgetUsd').value) || 10,
     enforceBudgetLimit: $('enforceBudgetLimit').checked,
+    asrUsdPerHour: $('asrUsdPerHour').value.trim(),
+    asrMonthlyMinutesLimit: Number($('asrMonthlyMinutesLimit').value),
     customPriceInputPerM: $('customPriceInputPerM').value.trim(),
     customPriceOutputPerM: $('customPriceOutputPerM').value.trim(),
     fontSizeTrans: Number($('fontSizeTrans').value) || 24,
@@ -285,6 +300,19 @@ function collectSettingsFromForm() {
 }
 
 async function saveAllSettings(customSuccessMsg) {
+  // These controls live in separate tabs, outside a native form. Show the
+  // offending panel before asking Chrome to display its validation message.
+  const quotaFields = document.querySelectorAll(
+    '#batchSize, #contextLines, #danmakuBatchSize, #prefetchLeadSeconds, #sliceOverlapSeconds, #tab-billing input[type=number]'
+  );
+  for (const field of quotaFields) {
+    if (!field.checkValidity()) {
+      const tab = field.closest('.tab-panel').id.slice(4);
+      document.querySelector(`.nav-item[data-tab="${tab}"]`).click();
+      field.reportValidity();
+      return false;
+    }
+  }
   const extraJson = $('asrExtraParamsJson').value.trim();
   if (extraJson) {
     try {
@@ -319,7 +347,7 @@ async function refreshBillingStats() {
     const u = resp.usage;
     const budget = Math.max(0.1, Number(resp.monthlyBudgetUsd) || 10);
     const usd = Number(u.totalUsd) || 0;
-    const pct = Math.min(100, (usd / budget) * 100);
+    const pct = (usd / budget) * 100;
 
     const estNote = u.hasEstimatedTokens ? ' · 含估算' : '';
     $('billingMonthTitle').textContent = `${u.month} 账单总览（共 ${u.totalRequests || 0} 次翻译请求${estNote}）`;
@@ -327,6 +355,14 @@ async function refreshBillingStats() {
     $('kpiPromptTok').textContent = (u.totalPromptTokens || 0).toLocaleString();
     $('kpiOutputTok').textContent = (u.totalOutputTokens || 0).toLocaleString();
     $('kpiAsrMin').textContent = `${((u.asrSeconds || 0) / 60).toFixed(1)} 分钟`;
+    const asrCost = u.hasUnpricedAsr && !u.asrUsd ? '未定价' : `已计 $${Number(u.asrUsd || 0).toFixed(4)}`;
+    $('kpiAsrCost').textContent = `${u.asrRequests || 0} 次 · ${asrCost}`;
+    $('billingAsrNotice').classList.toggle('hidden', !u.hasUnpricedAsr);
+    const reservations = [];
+    if (u.reservedUsd > 0) reservations.push(`$${u.reservedUsd.toFixed(4)}`);
+    if (u.reservedAsrSeconds > 0) reservations.push(`ASR ${(u.reservedAsrSeconds / 60).toFixed(1)} 分钟`);
+    $('billingReserved').classList.toggle('hidden', !reservations.length);
+    $('billingReserved').textContent = `正在处理的请求已预留 ${reservations.join(' · ')}`;
 
     const unpricedBanner = $('billingUnpricedNotice');
     if (unpricedBanner) {
@@ -335,7 +371,7 @@ async function refreshBillingStats() {
 
     $('billingBudgetText').textContent = `$${usd.toFixed(4)} / $${budget.toFixed(2)} (${pct.toFixed(1)}%)`;
     const bar = $('billingBarFill');
-    bar.style.width = `${pct.toFixed(1)}%`;
+    bar.style.width = `${Math.min(100, pct).toFixed(1)}%`;
     bar.classList.remove('warn', 'danger');
     if (pct >= 90) bar.classList.add('danger');
     else if (pct >= 70) bar.classList.add('warn');
@@ -373,6 +409,17 @@ async function refreshBillingStats() {
       cells.forEach((val, i) => {
         const td = document.createElement('td');
         td.textContent = val;
+        if ((i === 2 || i === 3) && (info.subtitle || info.danmaku)) {
+          const field = i === 2 ? 'promptTokens' : 'outputTokens';
+          const sub = info.subtitle?.[field] || 0;
+          const dm = info.danmaku?.[field] || 0;
+          const old = Math.max(0, (info[field] || 0) - sub - dm);
+          const split = document.createElement('small');
+          split.style.display = 'block';
+          split.textContent = `字幕 ${sub.toLocaleString()} · 弹幕 ${dm.toLocaleString()}` +
+            (old ? ` · 旧版未分类 ${old.toLocaleString()}` : '');
+          td.appendChild(split);
+        }
         if (i === 4) {
           td.style.color = info.priceKnown === false ? '#fbbf24' : '#34d399';
           td.style.fontWeight = '600';
@@ -539,7 +586,7 @@ function bindEvents() {
   });
 
   $('btnResetBilling').addEventListener('click', async () => {
-    if (!confirm('确定要清零本月的本地账单统计吗？')) return;
+    if (!confirm('清零会重置本地预算和 ASR 时长统计，服务商已产生的费用不会撤销。确定继续吗？')) return;
     await chrome.runtime.sendMessage({ type: 'RESET_MONTHLY_USAGE' });
     await refreshBillingStats();
     showToast('本月统计已清零');
@@ -562,6 +609,8 @@ function bindEvents() {
   $('translateModel').addEventListener('input', syncConditionalVisibility);
   $('translateBaseUrl').addEventListener('input', updateDanmakuEffectiveHint);
   $('translateReasoningEffort').addEventListener('change', syncConditionalVisibility);
+  $('batchSize').addEventListener('input', syncConditionalVisibility);
+  $('allowAsrFallback').addEventListener('change', syncConditionalVisibility);
   $('danmakuProvider').addEventListener('change', () => {
     const prov = $('danmakuProvider').value;
     const curModel = $('danmakuCustomModel').value.trim().toLowerCase();

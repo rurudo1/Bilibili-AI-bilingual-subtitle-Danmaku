@@ -20,6 +20,9 @@
   let sliceStates = new Map(); // sliceIndex -> { status, error, cues }
   let inFlightSlices = new Map(); // sliceIndex -> runToken (synchronous lock BEFORE any await!)
   let sliceRunSeq = 0;
+  let subtitleEpoch = 0;
+  let seekTimer = null;
+  const checkpoints = new Map(); // run token -> batch cache writer
   let mergedCues = [];
   let activeOfficialTrack = null; // { id, lan, lan_doc, subtitle_url, isAi }
   let officialSourceCues = null; // full cues fetched from Bilibili official subtitle JSON
@@ -34,6 +37,28 @@
   let extensionInvalidated = false;
   let officialStatusWaiters = [];
   let playUrlWaiters = [];
+
+  function canScheduleSubtitles() {
+    return isEnabled && !extensionInvalidated && !document.hidden && settings.displayMode !== 'hidden';
+  }
+
+  function stopSubtitleJobs() {
+    subtitleEpoch++;
+    initPromise = null;
+    initFailedMessage = '';
+    for (const idx of inFlightSlices.keys()) {
+      const state = sliceStates.get(idx);
+      if (state?.status !== 'ready' && state?.status !== 'error') sliceStates.delete(idx);
+    }
+    inFlightSlices.clear();
+    checkpoints.clear();
+    if (currentVideoKey) safeSendMessage({ type: 'CANCEL_SUBTITLE_JOBS', sessionKey: currentVideoKey });
+  }
+
+  function stopDanmakuJobs() {
+    resetDanmakuJobs();
+    if (currentVideoKey) safeSendMessage({ type: 'CANCEL_DANMAKU_JOBS', sessionKey: currentVideoKey });
+  }
 
   function safeSendMessage(payload) {
     if (extensionInvalidated) return Promise.resolve(null);
@@ -252,7 +277,7 @@
           for (const s of dmSlices) {
             if (s.nomEnd > segStart && s.nomStart < segEnd) {
               danmakuManager.processedSlices.delete(s.index);
-              danmakuManager.failedSlices.delete(s.index);
+              // Permanent errors remain blocked until the user retries.
             }
           }
           diag('DANMAKU_SEG_UPGRADED', {
@@ -292,11 +317,8 @@
         // Hot-switch: if Qwen ASR already started before wbi/v2 arrived, cancel ASR immediately and switch to free official subtitles!
         if (isEnabled && !activeOfficialTrack && !forceQwenAsrForVideo && usableTrack) {
           diag('HOT_SWITCH_OFFICIAL', { track: usableTrack.lan_doc, url: usableTrack.subtitle_url });
-          safeSendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey });
+          stopSubtitleJobs();
           slicer = null;
-          initPromise = null;
-          initFailedMessage = '';
-          inFlightSlices.clear();
           slices = [];
           sliceStates.clear();
           mergedCues = [];
@@ -315,13 +337,11 @@
   const overlay = new BiliSubtitleOverlay({
     onToggleEnabled: () => toggleEnabled(),
     onToggleForceAsr: async (forceAsr) => {
+      stopSubtitleJobs();
       forceQwenAsrForVideo = Boolean(forceAsr);
       activeOfficialTrack = null;
       officialSourceCues = null;
       slicer = null;
-      initPromise = null;
-      initFailedMessage = '';
-      inFlightSlices.clear();
       slices = [];
       sliceStates.clear();
       mergedCues = [];
@@ -337,25 +357,9 @@
         );
       }
     },
-    onTargetLanguageChange: async (newLang) => {
-      await updateSettingsPatch({ targetLanguage: newLang });
-      if (isEnabled) {
-        await refreshTranslationsFromCacheOrRun();
-      }
-    },
-    onDisplayModeChange: async (newMode) => {
-      await updateSettingsPatch({ displayMode: newMode });
-      renderActiveCue();
-    },
-    onDanmakuToggle: async (enabledVal) => {
-      await updateSettingsPatch({ danmakuEnabled: Boolean(enabledVal) });
-      danmakuManager.failedSlices.clear();
-      danmakuManager.mount(overlay.hostEl, settings);
-      renderDanmakuSlicesUi();
-      if (settings.danmakuEnabled) {
-        scheduleDanmakuForCurrentTime();
-      }
-    },
+    onTargetLanguageChange: (lang) => updateSettingsPatch({ targetLanguage: lang }),
+    onDisplayModeChange: (mode) => updateSettingsPatch({ displayMode: mode }),
+    onDanmakuToggle: (enabled) => updateSettingsPatch({ danmakuEnabled: Boolean(enabled) }),
     onDanmakuModeChange: async (dmMode) => {
       await updateSettingsPatch({ danmakuDisplayMode: dmMode });
       danmakuManager.mount(overlay.hostEl, settings);
@@ -375,24 +379,13 @@
       danmakuManager.processedSlices.delete(idx);
       ensureDanmakuSliceReady(idx, null, { force: true });
     },
-    onRetranslate: async () => {
-      if (!currentVideoKey) return;
-      await Cache.clearVideoTranslationCache(currentVideoKey);
-      inFlightSlices.clear();
-      for (const [idx, st] of sliceStates.entries()) {
-        if (st.status === 'ready' || st.status === 'error') {
-          sliceStates.set(idx, { status: 'idle', cues: [] });
-        }
-      }
-      rebuildMergedCues();
-      if (!isEnabled) isEnabled = true;
-      await scheduleForCurrentTime(true);
-    },
+    onRetranslate: retranslateVideo,
     onExportSrt: () => exportSrtFile(),
     onClearCache: async () => {
       if (!currentVideoKey) return;
+      stopSubtitleJobs();
+      stopDanmakuJobs();
       await Cache.clearVideoCache(currentVideoKey);
-      inFlightSlices.clear();
       sliceStates.clear();
       mergedCues = [];
       danmakuManager.processedSlices.clear();
@@ -431,6 +424,39 @@
     }
   });
 
+  async function retranslateVideo() {
+    if (!currentVideoKey || ['hidden', 'orig_only'].includes(settings.displayMode)) {
+      updateUiStatus('请切换到显示译文的模式后再重翻');
+      return;
+    }
+    const key = currentVideoKey;
+    stopSubtitleJobs();
+    const epoch = subtitleEpoch;
+    await Cache.clearVideoTranslationCache(key);
+    if (key !== currentVideoKey || epoch !== subtitleEpoch) return;
+    sliceStates.clear();
+    rebuildMergedCues();
+    isEnabled = true;
+    await scheduleForCurrentTime(true);
+  }
+
+  function handleDisplayChange(oldMode) {
+    if (oldMode === settings.displayMode) return;
+    if (settings.displayMode === 'hidden') {
+      stopSubtitleJobs();
+      updateUiStatus('已隐藏并暂停字幕');
+      return;
+    }
+    if (oldMode === 'orig_only' || settings.displayMode === 'orig_only' || oldMode === 'hidden') {
+      stopSubtitleJobs();
+      for (const [idx, st] of sliceStates) {
+        if (st.sourceOnly || st.status === 'error') sliceStates.delete(idx);
+      }
+      rebuildMergedCues();
+      scheduleForCurrentTime(true);
+    }
+  }
+
   async function loadSettings() {
     try {
       const resp = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
@@ -444,13 +470,15 @@
   }
 
   async function updateSettingsPatch(patch) {
-    settings = Config.mergeSettings(Object.assign({}, settings, patch));
-    overlay.applySettings(settings);
-    try {
-      await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
-    } catch {
-      // Ignore
+    // Apply changes in one place (storage.onChanged), with the old settings
+    // still available for invalidating outstanding requests and cache signatures.
+    if (patch.danmakuEnabled === false || patch.targetLanguage) stopDanmakuJobs();
+    if (patch.displayMode === 'hidden' || patch.displayMode === 'orig_only' || patch.targetLanguage) {
+      stopSubtitleJobs();
     }
+    const next = Config.mergeSettings({ ...settings, ...patch });
+    const result = await safeSendMessage({ type: 'SAVE_SETTINGS', settings: next });
+    if (!result?.ok) updateUiStatus('未能保存设置，请重新加载页面', true);
   }
 
   async function refreshOverlayBilling() {
@@ -469,6 +497,7 @@
       refreshOverlayBilling();
     }
     if (area === 'local' && changes.biliqwen_settings && changes.biliqwen_settings.newValue) {
+      const previous = settings;
       const prevTransSig = currentSnapshot
         ? Config.getTranslateCacheSignature(settings, currentSnapshot.title)
         : '';
@@ -484,26 +513,46 @@
         ? Config.getDanmakuCacheSignature(settings, currentSnapshot.title)
         : '';
       danmakuManager.mount(overlay.hostEl, settings);
-      if (isEnabled && !document.hidden && prevTransSig && nextTransSig && prevTransSig !== nextTransSig) {
+      const sourceChanged = ['allowAsrFallback', 'preferOfficialSubtitles', 'useBilibiliAiSubtitles',
+        'asrLanguage', 'asrModel', 'sliceOverlapSeconds', 'firstSliceSeconds', 'sliceSeconds']
+        .some(key => settings[key] !== previous[key]);
+      if (sourceChanged) {
+        stopSubtitleJobs();
+        activeOfficialTrack = officialSourceCues = slicer = null;
+        slices = [];
+        sliceStates.clear();
+        rebuildMergedCues();
+        if (canScheduleSubtitles()) scheduleForCurrentTime(true);
+      } else if (prevTransSig && nextTransSig && prevTransSig !== nextTransSig) {
         refreshTranslationsFromCacheOrRun();
-      }
-      if (settings.danmakuEnabled) {
-        if (prevDmSig && nextDmSig && prevDmSig !== nextDmSig) {
-          danmakuManager.translations.clear();
-          danmakuManager.translatedEvents = [];
-          danmakuManager.processedSlices.clear();
-          danmakuManager.failedSlices.clear();
-          danmakuManager.sliceStates.clear();
-          danmakuManager.panelCursor = 0;
-        }
-        renderDanmakuSlicesUi();
-        // Only trigger immediate re-translation on the active foreground tab (never burn API calls on hidden tabs!)
-        if (!document.hidden) {
-          scheduleDanmakuForCurrentTime();
-        }
       } else {
-        renderDanmakuSlicesUi();
+        handleDisplayChange(previous.displayMode);
       }
+      if (previous.displayMode !== settings.displayMode) renderActiveCue();
+      if ((previous.danmakuEnabled && !settings.danmakuEnabled) || prevDmSig !== nextDmSig || sourceChanged) {
+        stopDanmakuJobs();
+      }
+      if (prevDmSig !== nextDmSig || sourceChanged) {
+        danmakuManager.translations.clear();
+        danmakuManager.translatedEvents = [];
+        danmakuManager.processedSlices.clear();
+        danmakuManager.failedSlices.clear();
+        danmakuManager.sliceStates.clear();
+        danmakuManager.panelCursor = 0;
+      }
+      if (settings.danmakuEnabled && !previous.danmakuEnabled) danmakuManager.failedSlices.clear();
+      renderDanmakuSlicesUi();
+      if (settings.danmakuEnabled && !document.hidden) scheduleDanmakuForCurrentTime();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopSubtitleJobs();
+      stopDanmakuJobs();
+    } else {
+      if (canScheduleSubtitles()) scheduleForCurrentTime(false);
+      if (settings.danmakuEnabled) scheduleDanmakuForCurrentTime();
     }
   });
 
@@ -522,11 +571,13 @@
 
     if (videoEl) {
       videoEl.removeEventListener('timeupdate', onTimeUpdate);
+      videoEl.removeEventListener('seeking', onSeeking);
       videoEl.removeEventListener('seeked', onSeeked);
       videoEl.removeEventListener('play', onPlay);
     }
     videoEl = v;
     videoEl.addEventListener('timeupdate', onTimeUpdate);
+    videoEl.addEventListener('seeking', onSeeking);
     videoEl.addEventListener('seeked', onSeeked);
     videoEl.addEventListener('play', onPlay);
   }
@@ -541,6 +592,7 @@
     if (videoEl && settings.danmakuEnabled) {
       danmakuManager.onTimeUpdate(videoEl.currentTime);
     }
+    if (videoEl?.seeking || seekTimer) return;
     const now = Date.now();
     if (now - lastTickMs < 350) return;
     lastTickMs = now;
@@ -552,20 +604,35 @@
     }
   }
 
+  function onSeeking() {
+    clearTimeout(seekTimer);
+    seekTimer = null;
+  }
+
   function onSeeked() {
     renderActiveCue();
-    if (videoEl && settings.danmakuEnabled) {
-      danmakuManager.onTimeUpdate(videoEl.currentTime);
-    }
-    if (isEnabled) {
-      scheduleForCurrentTime(true);
-    }
-    if (settings.danmakuEnabled) {
-      scheduleDanmakuForCurrentTime();
-    }
+    clearTimeout(seekTimer);
+    seekTimer = setTimeout(() => {
+      seekTimer = null;
+      if (!videoEl || videoEl.seeking || document.hidden) return;
+      const target = findSliceIndexAtTime(videoEl.currentTime);
+      for (const [idx, token] of inFlightSlices) {
+        if (idx === target) continue;
+        checkpoints.delete(token);
+        inFlightSlices.delete(idx);
+        if (sliceStates.get(idx)?.status !== 'ready') sliceStates.delete(idx);
+        safeSendMessage({ type: 'CANCEL_SUBTITLE_JOBS', sessionKey: currentVideoKey, sliceIndex: idx });
+      }
+      if (isEnabled) scheduleForCurrentTime(true);
+      if (settings.danmakuEnabled) {
+        danmakuManager.onTimeUpdate(videoEl.currentTime);
+        scheduleDanmakuForCurrentTime();
+      }
+    }, 300);
   }
 
   function onPlay() {
+    if (videoEl?.seeking || seekTimer) return;
     if (isEnabled) {
       scheduleForCurrentTime(false);
     }
@@ -672,7 +739,9 @@
           const nextIdx = currentSliceIndex + 1;
           const nextSt = sliceStates.get(nextIdx);
           if (nextIdx < slices.length && (!nextSt || nextSt.status === 'idle')) {
-            text = `切片 ${currentSliceIndex + 1} 已就绪（快播完前 ${settings.prefetchLeadSeconds}s 自动预加载下一片）`;
+            text = Number(settings.prefetchLeadSeconds) > 0
+              ? `切片 ${currentSliceIndex + 1} 已就绪（结束前 ${settings.prefetchLeadSeconds}s 预加载下一片）`
+              : `切片 ${currentSliceIndex + 1} 已就绪（预加载已关闭）`;
           } else if (nextIdx < slices.length && nextSt && nextSt.status === 'ready') {
             text = `切片 ${currentSliceIndex + 1} 播放中 · 切片 ${nextIdx + 1} 已预加载完成 ✓`;
           } else {
@@ -736,7 +805,7 @@
 
   function pickBestOfficialTrack(tracks, opts = {}) {
     if (!Array.isArray(tracks) || tracks.length === 0) return null;
-    if (forceQwenAsrForVideo || settings.preferOfficialSubtitles === false) return null;
+    if (forceQwenAsrForVideo || (settings.preferOfficialSubtitles === false && settings.allowAsrFallback !== false)) return null;
 
     if (opts.checkDom && getBilibiliPlayerSubtitleUiState() === 'none') {
       return null;
@@ -846,6 +915,8 @@
     if (initPromise) return initPromise;
 
     const mySession = sessionId;
+    const epoch = subtitleEpoch;
+    const stale = () => mySession !== sessionId || epoch !== subtitleEpoch || !canScheduleSubtitles();
     initFailedMessage = '';
     initPromise = (async () => {
       const prevCid = currentSnapshot ? Number(currentSnapshot.cid) || 0 : 0;
@@ -856,7 +927,7 @@
       const prevHasOfficial = currentSnapshot ? currentSnapshot.hasOfficialSubtitles : null;
 
       const snap = (await requestPageInfo()) || currentSnapshot;
-      if (mySession !== sessionId) return false;
+      if (stale()) return false;
       if (snap) {
         // Never lose previously captured official subtitle tracks ONLY when it is the exact same cid
         const sameCid = prevCid > 0 && Number(snap.cid) === prevCid;
@@ -876,13 +947,13 @@
 
       // 1. Prefer Bilibili's own official/built-in subtitles ONLY from trusted /x/player/wbi/v2 matching this exact cid!
       // (Never call deprecated /x/player/v2 without WBI, which is infamous for returning random other videos' subtitles!)
-      if (currentSnapshot && !forceQwenAsrForVideo && settings.preferOfficialSubtitles !== false) {
+      if (currentSnapshot && !forceQwenAsrForVideo && (settings.preferOfficialSubtitles !== false || settings.allowAsrFallback === false)) {
         if (currentSnapshot.hasOfficialSubtitles === null && (!currentSnapshot.officialSubtitles || currentSnapshot.officialSubtitles.length === 0)) {
           updateUiStatus('正在检测 B 站自带字幕...');
           await waitForOfficialSubtitleStatus(mySession, 2500);
-          if (mySession !== sessionId) return false;
+          if (stale()) return false;
           const freshSnap = await requestPageInfo();
-          if (mySession !== sessionId) return false;
+          if (stale()) return false;
           if (freshSnap && Number(freshSnap.cid) === Number(currentSnapshot.cid)) {
             if (freshSnap.officialSubtitles && freshSnap.officialSubtitles.length > 0) {
               currentSnapshot.officialSubtitles = freshSnap.officialSubtitles;
@@ -899,7 +970,7 @@
         // Cross-check against Bilibili's own player CC button DOM (ground truth against backend cache pollution!)
         if (bestTrack && getBilibiliPlayerSubtitleUiState() === 'none') {
           await new Promise((r) => setTimeout(r, 400));
-          if (mySession !== sessionId) return false;
+          if (stale()) return false;
           if (getBilibiliPlayerSubtitleUiState() === 'none') {
             diag('OFFICIAL_REJECT_NO_CC_BTN', {
               bvid: currentSnapshot.bvid,
@@ -924,7 +995,7 @@
           updateUiStatus(`正在免费拉取 B 站${bestTrack.lan_doc || '自带字幕'}...`);
           // Do NOT silently fall back to paid Qwen ASR when official track exists!
           const officialCues = await fetchOfficialSubtitleCues(bestTrack.subtitle_url);
-          if (mySession !== sessionId) return false;
+          if (stale()) return false;
           activeOfficialTrack = bestTrack;
           officialSourceCues = officialCues;
           const lastEnd = officialCues[officialCues.length - 1].end || 0;
@@ -936,6 +1007,10 @@
         }
       }
 
+      if (settings.allowAsrFallback === false && !forceQwenAsrForVideo) {
+        throw new Error('没有可用自带字幕，已按设置禁止自动语音识别');
+      }
+
       // 2. Fallback to Qwen ASR audio slicing (only when video genuinely has no usable official track or user forced ASR)
       activeOfficialTrack = null;
       officialSourceCues = null;
@@ -944,9 +1019,9 @@
       if (!currentSnapshot || ((!currentSnapshot.audioStreams || !currentSnapshot.audioStreams.length) && !currentSnapshot.durlFallback)) {
         updateUiStatus('正在等待当前视频音频流就绪...');
         await waitForPlayUrlReady(mySession, 3000);
-        if (mySession !== sessionId) return false;
+        if (stale()) return false;
         const freshPlaySnap = await requestPageInfo();
-        if (mySession !== sessionId) return false;
+        if (stale()) return false;
         if (freshPlaySnap && ((freshPlaySnap.audioStreams && freshPlaySnap.audioStreams.length) || freshPlaySnap.durlFallback)) {
           currentSnapshot = Object.assign({}, currentSnapshot, freshPlaySnap);
         }
@@ -971,7 +1046,7 @@
       );
 
       const initInfo = await slicer.initialize();
-      if (mySession !== sessionId) return false;
+      if (stale()) return false;
       const totalDur = Math.max(initInfo.totalDuration || 0, fallbackDur || 0);
       if (totalDur <= 0) {
         throw new Error('无法确定视频时长，请等待视频加载。');
@@ -982,17 +1057,19 @@
       return true;
     })()
       .catch((err) => {
+        if (stale()) return false;
         initFailedMessage = err && err.message ? err.message : String(err);
         throw err;
       })
       .finally(() => {
-        initPromise = null;
+        if (epoch === subtitleEpoch) initPromise = null;
       });
 
     return initPromise;
   }
 
   async function hydrateCachedSlices() {
+    const epoch = subtitleEpoch;
     if (!currentVideoKey || !currentSnapshot || !slices.length) return;
     const sourceSig = getActiveSourceSignature();
     const transSig = Config.getTranslateCacheSignature(settings, currentSnapshot.title);
@@ -1000,6 +1077,7 @@
     for (const s of slices) {
       const trKey = Cache.makeTransKey(currentVideoKey, sourceSig, transSig, s.index);
       const cached = await Cache.getTransSlice(trKey);
+      if (epoch !== subtitleEpoch) return;
       if (cached && Array.isArray(cached.cues)) {
         sliceStates.set(s.index, { status: 'ready', cues: cached.cues });
       }
@@ -1009,15 +1087,20 @@
   }
 
   async function refreshTranslationsFromCacheOrRun() {
-    if (!slices.length) return;
-    inFlightSlices.clear();
+    stopSubtitleJobs();
+    const epoch = subtitleEpoch;
     sliceStates.clear();
+    rebuildMergedCues();
     await hydrateCachedSlices();
-    await scheduleForCurrentTime(true);
+    if (epoch === subtitleEpoch && canScheduleSubtitles()) await scheduleForCurrentTime(true);
   }
 
   async function ensureSliceReady(sliceIndex, opts = {}) {
-    if (sliceIndex < 0 || sliceIndex >= slices.length) return;
+    if (!canScheduleSubtitles() || sliceIndex < 0 || sliceIndex >= slices.length) return;
+    if (inFlightSlices.size >= 2 && !inFlightSlices.has(sliceIndex)) {
+      if (opts.forceRetry) updateUiStatus('已有两片正在处理，请稍后再试');
+      return;
+    }
     const mySession = sessionId;
 
     // SYNCHRONOUS in-flight lock BEFORE any await!
@@ -1048,7 +1131,7 @@
     }
 
     const tCfg = Config.getEffectiveTranslateConfig(settings);
-    if (!tCfg.apiKey) {
+    if (!tCfg.apiKey && settings.displayMode !== 'orig_only') {
       const msg = '请先点击「⚙ 设置」填写翻译 API Key';
       sliceStates.set(sliceIndex, { status: 'error', error: msg });
       updateUiStatus(msg, true);
@@ -1058,7 +1141,7 @@
 
     const myRunToken = ++sliceRunSeq;
     inFlightSlices.set(sliceIndex, myRunToken);
-    const isStillOwner = () => mySession === sessionId && inFlightSlices.get(sliceIndex) === myRunToken;
+    const isStillOwner = () => canScheduleSubtitles() && mySession === sessionId && inFlightSlices.get(sliceIndex) === myRunToken;
 
     const slice = slices[sliceIndex];
     const sourceSig = getActiveSourceSignature();
@@ -1094,6 +1177,9 @@
         if (cachedAsr && Array.isArray(cachedAsr.cues)) {
           rawCues = cachedAsr.cues;
         } else {
+          if (settings.displayMode === 'orig_only' && !forceQwenAsrForVideo) {
+            throw new Error('仅原文模式没有可用字幕或识别缓存，已暂停自动语音识别');
+          }
           // Extract audio slice WAV in browser
           sliceStates.set(sliceIndex, { status: 'slicing' });
           updateUiStatus();
@@ -1111,6 +1197,7 @@
 
             const asrResp = await chrome.runtime.sendMessage({
               type: 'RUN_SLICE_ASR',
+              forceAsr: forceQwenAsrForVideo,
               sessionKey: currentVideoKey,
               sliceIndex,
               wavBase64: wavObj.wavBase64,
@@ -1153,6 +1240,14 @@
 
       if (!isStillOwner()) return;
 
+      if (settings.displayMode === 'orig_only') {
+        // Never save raw cues as final translations, even when IDs and times match.
+        sliceStates.set(sliceIndex, { status: 'ready', cues: rawCues, sourceOnly: true });
+        rebuildMergedCues();
+        updateUiStatus();
+        return;
+      }
+
       // 3. Batch translate via background service worker
       if (rawCues.length === 0) {
         sliceStates.set(sliceIndex, { status: 'ready', cues: [] });
@@ -1174,12 +1269,27 @@
       let initialContext = [];
       const prevState = sliceStates.get(sliceIndex - 1);
       if (prevState && prevState.status === 'ready' && Array.isArray(prevState.cues)) {
-        const ctxN = Math.max(0, Number(settings.contextLines) || 4);
+        const ctxN = Math.max(0, Number(settings.contextLines ?? 2));
         if (ctxN > 0) initialContext = prevState.cues.slice(-ctxN);
       }
 
+      const partialKey = transKey + '::partial';
+      const partial = await Cache.getTransSlice(partialKey);
+      if (!isStillOwner()) return;
+      const completedBatches = Array.isArray(partial?.completedBatches) ? partial.completedBatches : [];
+      checkpoints.set(myRunToken, async (index, cues) => {
+        if (!isStillOwner()) return { stale: true };
+        completedBatches[index] = cues;
+        const saved = await Cache.putTransSlice({
+          key: partialKey, videoKey: currentVideoKey, sliceIndex, completedBatches: completedBatches.slice()
+        });
+        if (saved === false) diag('CHECKPOINT_WRITE_FAILED', { sliceIndex, index });
+        return { ok: true };
+      });
       const trResp = await chrome.runtime.sendMessage({
         type: 'RUN_TRANSLATE_SLICE',
+        runToken: myRunToken,
+        completedBatches,
         sessionKey: currentVideoKey,
         sliceIndex,
         cues: rawCues,
@@ -1203,19 +1313,20 @@
 
       const translatedCues = trResp.cues || [];
       sliceStates.set(sliceIndex, { status: 'ready', cues: translatedCues });
-      await Cache.putTransSlice({
+      const saved = await Cache.putTransSlice({
         key: transKey,
         videoKey: currentVideoKey,
         sliceIndex,
         cues: translatedCues
       });
 
+      if (!isStillOwner()) return;
+      if (saved) await Cache.deleteTransSlice(partialKey);
+      if (!isStillOwner()) return;
       rebuildMergedCues();
       updateUiStatus();
       refreshOverlayBilling();
-      if (settings.danmakuEnabled) {
-        ensureDanmakuSliceReady(sliceIndex, rawCues);
-      }
+      if (settings.danmakuEnabled) scheduleDanmakuForCurrentTime();
     } catch (err) {
       if (!isStillOwner()) return;
       const errMsg = err && err.message ? err.message : String(err);
@@ -1223,6 +1334,7 @@
       sliceStates.set(sliceIndex, { status: 'error', error: errMsg });
       updateUiStatus(`切片 ${sliceIndex + 1} 失败：${errMsg}`, true);
     } finally {
+      checkpoints.delete(myRunToken);
       if (inFlightSlices.get(sliceIndex) === myRunToken) {
         inFlightSlices.delete(sliceIndex);
       }
@@ -1251,9 +1363,97 @@
     overlay.renderDanmakuSlices(dmSlices, danmakuManager.sliceStates, curIdx, Boolean(settings.danmakuEnabled));
   }
 
+  let danmakuGeneration = 0;
+  const pendingDanmakuRequests = new Map(); // normalized text -> shared response promise
+  const dmTextKey = window.BiliQwenDanmaku.normalizeDanmakuKey;
+
+  function resetDanmakuJobs() {
+    danmakuGeneration++;
+    if (highLikeRescueTimer) clearTimeout(highLikeRescueTimer);
+    highLikeRescueTimer = null;
+    pendingHighLikeRescue.clear();
+    pendingDanmakuRequests.clear();
+    danmakuManager.rescuedHighLikeKeys.clear();
+    for (const idx of danmakuManager.inflightSlices) {
+      const status = danmakuManager.sliceStates.get(idx)?.status;
+      if (status === 'loading_seg' || status === 'translating') {
+        danmakuManager.sliceStates.delete(idx);
+      }
+    }
+    danmakuManager.inflightSlices.clear();
+  }
+
+  function canRunDanmaku(generation) {
+    return generation === danmakuGeneration && settings.danmakuEnabled && !document.hidden &&
+      !extensionInvalidated && Boolean(currentSnapshot?.cid);
+  }
+
+  function shouldLoadDanmakuSlice(plan, index) {
+    if (!videoEl || videoEl.seeking || seekTimer) return false;
+    const t = videoEl ? videoEl.currentTime : 0;
+    const slice = plan[index];
+    if (t >= slice.nomStart) return t < slice.nomEnd || slice.isLast;
+    const lead = Math.max(0, Math.min(120, Number(settings.prefetchLeadSeconds ?? 15)));
+    return lead > 0 && index > 0 && t >= plan[index - 1].nomStart &&
+      slice.nomStart - t <= lead && !(videoEl && videoEl.paused);
+  }
+
+  // Install the claims synchronously, before awaiting the network. The UI
+  // rescue path and adjacent slices can encounter the same normalized text.
+  async function requestDanmakuBatch(items, sliceIndex, subtitleContext, generation) {
+    if (!canRunDanmaku(generation)) return { aborted: true };
+    const shared = new Set();
+    const fresh = [];
+    for (const item of items) {
+      if (danmakuManager.getTranslation(item.text)) continue;
+      const pending = pendingDanmakuRequests.get(dmTextKey(item.text));
+      if (pending) shared.add(pending);
+      else fresh.push(item);
+    }
+    if (fresh.length) {
+      const request = safeSendMessage({
+        type: 'RUN_TRANSLATE_DANMAKU',
+        sessionKey: currentVideoKey,
+        sliceIndex,
+        items: fresh,
+        subtitleContext,
+        videoMeta: {
+          title: currentSnapshot.title || '',
+          desc: currentSnapshot.desc || '',
+          owner: currentSnapshot.owner || ''
+        }
+      }).then((resp) => {
+        if (canRunDanmaku(generation) && resp && resp.ok && resp.dict) {
+          for (const [text, translated] of Object.entries(resp.dict)) {
+            danmakuManager.setTranslation(text, translated);
+          }
+        }
+        return resp;
+      }).finally(() => {
+        for (const item of fresh) {
+          const key = dmTextKey(item.text);
+          if (pendingDanmakuRequests.get(key) === request) pendingDanmakuRequests.delete(key);
+        }
+      });
+      for (const item of fresh) pendingDanmakuRequests.set(dmTextKey(item.text), request);
+      shared.add(request);
+    }
+    const responses = await Promise.all(shared);
+    if (!canRunDanmaku(generation)) return { aborted: true };
+    for (const resp of responses) {
+      if (!resp || !resp.ok || !resp.dict) return resp;
+    }
+    const dict = Object.create(null);
+    for (const item of items) {
+      const translated = danmakuManager.getTranslation(item.text);
+      if (translated) dict[item.text] = translated;
+    }
+    return { ok: true, dict };
+  }
+
   async function ensureDanmakuSliceReady(sliceIndex, subtitleContextOverride, opts = {}) {
-    if (!settings.danmakuEnabled || !currentSnapshot || !currentSnapshot.cid) return;
-    const mySession = sessionId;
+    const generation = danmakuGeneration;
+    if (!canRunDanmaku(generation)) return;
 
     // Build virtual slice plan if ASR isn't started yet
     let targetSlices = slices;
@@ -1265,6 +1465,7 @@
       targetSlices = buildSlicePlan(dur, settings);
     }
     if (sliceIndex < 0 || sliceIndex >= targetSlices.length) return;
+    if (!opts.force && !shouldLoadDanmakuSlice(targetSlices, sliceIndex)) return;
     if (danmakuManager.inflightSlices.has(sliceIndex)) {
       return;
     }
@@ -1316,9 +1517,11 @@
       }
       const prev = danmakuManager.failedSlices.get(sliceIndex);
       const attempts = ((prev && prev.attempts) || 0) + 1;
-      const isFatal = /预算上限|尚未配置|\(401\)|\(403\)|\(404\)/.test(String(errMsg || ''));
-      const maxRetries = 2;
-      const backoffMs = attempts === 1 ? 10000 : 25000;
+      // The worker already backs off on 429 and handles malformed replies.
+      // Do not repeat its entire retry tree on each subsequent timeupdate.
+      const isFatal = /预算上限|尚未配置|\(4\d\d\)|超时|无法解析/.test(String(errMsg || ''));
+      const maxRetries = 1;
+      const backoffMs = 15000;
       danmakuManager.failedSlices.set(sliceIndex, {
         attempts,
         retryAfterMs: Date.now() + backoffMs,
@@ -1345,7 +1548,7 @@
         slice.nomEnd,
         requestDanmakuSegFromBridge
       );
-      if (mySession !== sessionId) return;
+      if (!canRunDanmaku(generation)) return;
 
       // If seg.so segment for this time range hasn't been fetched yet, do NOT permanently mark empty!
       const allSegsLoaded = danmakuManager.hasAllSegmentsLoaded(slice.nomStart, slice.nomEnd);
@@ -1365,8 +1568,8 @@
       );
 
       // Check IndexedDB cache for translated danmaku dict
-      const cached = opts.force ? null : await Cache.getDanmakuSlice(dmKey);
-      if (mySession !== sessionId) return;
+      const cached = await Cache.getDanmakuSlice(dmKey);
+      if (!canRunDanmaku(generation)) return;
 
       let activeLlmItems = llmItems;
       const seedDict = {};
@@ -1382,7 +1585,7 @@
           missingHighLike.length > 0 ||
           remainingItems.length >= Math.max(8, Math.ceil(llmItems.length * 0.2));
 
-        if (!needSupplement && allSegsLoaded) {
+        if (!opts.force && !cached.partial && !needSupplement && allSegsLoaded) {
           danmakuManager.processedSlices.add(sliceIndex);
           danmakuManager.failedSlices.delete(sliceIndex);
           danmakuManager.sliceStates.set(sliceIndex, {
@@ -1428,11 +1631,8 @@
         }
       }
 
-      // Progressive serial mini-batches (capped at 30 items/batch for high JSON reliability & fast streaming):
-      // 1) Strictly 1 in-flight danmaku request at a time -> avoids DashScope QPS/concurrency throttling!
-      // 2) ALWAYS front-load high-like thumbs-up danmakus into the VERY FIRST batch (~500ms turnaround!).
-      // 3) If user seeked into the middle of this slice, prioritize upcoming danmakus (>= currentTime - 3s) first!
-      const batchSize = Math.max(12, Math.min(30, Number(settings.danmakuBatchSize) || 30));
+      // Match the settings UI and the worker. Keep high-like and upcoming items first.
+      const batchSize = Math.max(10, Math.min(120, Math.trunc(Number(settings.danmakuBatchSize)) || 80));
       const curT = videoEl ? videoEl.currentTime : 0;
       const inCurrentSlice = curT >= slice.nomStart && curT < slice.nomEnd;
 
@@ -1461,7 +1661,12 @@
       let wasAborted = false;
 
       for (let bIdx = 0; bIdx < batches.length; bIdx++) {
-        if (mySession !== sessionId) return;
+        if (!canRunDanmaku(generation)) return;
+        if (!opts.force && !shouldLoadDanmakuSlice(targetSlices, sliceIndex)) {
+          danmakuManager.sliceStates.set(sliceIndex, { status: 'idle' });
+          renderDanmakuSlicesUi();
+          return;
+        }
         danmakuManager.sliceStates.set(sliceIndex, {
           status: 'translating',
           batchProgress: `${bIdx + 1}/${batches.length}`,
@@ -1477,39 +1682,37 @@
           ? subCtx.filter((c) => c.end >= minT && c.start <= maxT).slice(0, 25)
           : [];
 
-        const resp = await chrome.runtime.sendMessage({
-          type: 'RUN_TRANSLATE_DANMAKU',
-          sessionKey: currentVideoKey,
-          sliceIndex,
-          items: batch,
-          subtitleContext: localSubCtx,
-          videoMeta: {
-            title: currentSnapshot.title || '',
-            desc: currentSnapshot.desc || '',
-            owner: currentSnapshot.owner || ''
-          }
-        });
-
-        if (mySession !== sessionId) return;
+        const resp = await requestDanmakuBatch(batch, sliceIndex, localSubCtx, generation);
+        if (!canRunDanmaku(generation)) return;
         if (resp && resp.ok && resp.dict) {
           okBatches++;
           Object.assign(accumulatedDict, resp.dict);
           // Progressive render: immediately show translated danmaku for this batch!
           danmakuManager.applyTranslations(resp.dict, selectedEvents);
           refreshOverlayBilling();
+          if (bIdx + 1 < batches.length || !allSegsLoaded || Object.keys(resp.dict).length < batch.length) {
+            // Keep paid progress if the next batch fails or playback moves away.
+            await Cache.putDanmakuSlice({
+              key: dmKey, videoKey: currentVideoKey, sliceIndex, partial: true,
+              dict: Object.assign({}, seedDict, accumulatedDict)
+            });
+          }
         } else if (resp && resp.aborted) {
           wasAborted = true;
           break;
         } else {
           lastErrMsg = (resp && resp.error) || '弹幕翻译失败';
-          if (/预算上限|\(401\)|\(403\)|\(404\)/.test(lastErrMsg)) {
-            if (/预算上限/.test(lastErrMsg)) updateUiStatus(lastErrMsg, true);
-            break;
-          }
+          if (/预算上限/.test(lastErrMsg)) updateUiStatus(lastErrMsg, true);
+          break;
         }
       }
 
-      if (mySession !== sessionId) return;
+      if (!canRunDanmaku(generation)) return;
+      if (wasAborted) {
+        danmakuManager.sliceStates.set(sliceIndex, { status: 'idle' });
+        renderDanmakuSlicesUi();
+        return;
+      }
       const translatedCount = Object.keys(accumulatedDict).length;
       const elapsedMs = Date.now() - startedAt;
       const missingCount = Math.max(0, activeLlmItems.length - translatedCount);
@@ -1555,7 +1758,7 @@
           elapsedMs,
           model: tCfg.model
         });
-      } else if (okBatches > 0 && !allSegsLoaded) {
+      } else if (okBatches > 0 && !lastErrMsg && !allSegsLoaded && !hasSignificantDrop) {
         // Slice crossed a 6-minute seg.so boundary (e.g. 360s): first half is translated now,
         // wait for Bilibili to load the next seg.so and auto-fill the remaining second half (0 duplicate cost)!
         danmakuManager.failedSlices.set(sliceIndex, {
@@ -1597,39 +1800,23 @@
           willRetry,
           err: reason
         });
-      } else if (!wasAborted) {
-        recordSliceFailure(lastErrMsg || '弹幕翻译失败');
       } else {
-        danmakuManager.sliceStates.set(sliceIndex, { status: 'idle' });
-        renderDanmakuSlicesUi();
+        recordSliceFailure(lastErrMsg || '弹幕翻译失败');
       }
     } catch (err) {
+      if (!canRunDanmaku(generation)) return;
       const errMsg = (err && err.message) || String(err);
       recordSliceFailure(errMsg);
       console.warn(`[BiliQwen] 弹幕切片 ${sliceIndex} 翻译失败:`, err);
     } finally {
-      danmakuManager.inflightSlices.delete(sliceIndex);
-      // Immediately trigger next-slice danmaku prefetch as soon as current slice finishes!
-      if (
-        mySession === sessionId &&
-        settings.danmakuEnabled &&
-        !document.hidden &&
-        danmakuManager.processedSlices.has(sliceIndex)
-      ) {
-        setTimeout(() => {
-          if (mySession === sessionId) scheduleDanmakuForCurrentTime();
-        }, 50);
-      }
+      if (generation === danmakuGeneration) danmakuManager.inflightSlices.delete(sliceIndex);
     }
   }
 
   async function flushPendingHighLikeRescue() {
     highLikeRescueTimer = null;
-    if (!settings.danmakuEnabled || document.hidden || extensionInvalidated) {
-      pendingHighLikeRescue.clear();
-      return;
-    }
-    if (!currentSnapshot || !currentSnapshot.cid) {
+    const generation = danmakuGeneration;
+    if (!canRunDanmaku(generation) || !videoEl || videoEl.seeking || seekTimer) {
       pendingHighLikeRescue.clear();
       return;
     }
@@ -1644,7 +1831,7 @@
       pendingHighLikeRescue.delete(k);
       if (!item || !item.text) continue;
       // Skip if the regular slice batch already filled this translation during debounce!
-      if (danmakuManager.getTranslation(item.text)) continue;
+      if (danmakuManager.getTranslation(item.text) || pendingDanmakuRequests.has(k)) continue;
       batch.push(item);
       if (batch.length >= 6) break;
     }
@@ -1653,7 +1840,6 @@
     }
     if (!batch.length) return;
 
-    const mySession = sessionId;
     const minT = Math.min(...batch.map((d) => Number(d.time) || 0)) - 12;
     const maxT = Math.max(...batch.map((d) => Number(d.time) || 0)) + 12;
     const localSubCtx = Array.isArray(mergedCues)
@@ -1661,19 +1847,8 @@
       : [];
 
     try {
-      const resp = await safeSendMessage({
-        type: 'RUN_TRANSLATE_DANMAKU',
-        sessionKey: currentVideoKey,
-        sliceIndex: `highlike_${++highLikeRescueSeq}`,
-        items: batch,
-        subtitleContext: localSubCtx,
-        videoMeta: {
-          title: currentSnapshot.title || '',
-          desc: currentSnapshot.desc || '',
-          owner: currentSnapshot.owner || ''
-        }
-      });
-      if (mySession !== sessionId) return;
+      const resp = await requestDanmakuBatch(batch, `highlike_${++highLikeRescueSeq}`, localSubCtx, generation);
+      if (!canRunDanmaku(generation)) return;
       if (resp && resp.ok && resp.dict && Object.keys(resp.dict).length > 0) {
         danmakuManager.applyTranslations(resp.dict);
         refreshOverlayBilling();
@@ -1696,12 +1871,13 @@
         for (const sIdx of touchedSlices) {
           const dmKey = Cache.makeDanmakuKey(currentVideoKey, dmSig, sIdx);
           const prevCached = await Cache.getDanmakuSlice(dmKey);
-          if (mySession !== sessionId) return;
+          if (!canRunDanmaku(generation)) return;
           if (prevCached && prevCached.dict) {
             await Cache.putDanmakuSlice({
               key: dmKey,
               videoKey: currentVideoKey,
               sliceIndex: sIdx,
+              partial: Boolean(prevCached.partial),
               dict: Object.assign({}, prevCached.dict, resp.dict)
             });
           }
@@ -1713,14 +1889,10 @@
   }
 
   danmakuManager.onMissingHighLike = (origText, timeSec) => {
-    if (!settings.danmakuEnabled || document.hidden || extensionInvalidated) return;
-    if (!currentSnapshot || !currentSnapshot.cid) return;
+    if (!canRunDanmaku(danmakuGeneration)) return;
     const t = Number.isFinite(timeSec) && timeSec > 0 ? timeSec : videoEl ? videoEl.currentTime : 0;
-    const key =
-      window.BiliQwenDanmaku && typeof window.BiliQwenDanmaku.normalizeDanmakuKey === 'function'
-        ? window.BiliQwenDanmaku.normalizeDanmakuKey(origText)
-        : String(origText || '').trim().toLowerCase();
-    if (!key) return;
+    const key = dmTextKey(origText);
+    if (!key || pendingDanmakuRequests.has(key)) return;
     pendingHighLikeRescue.set(key, { text: origText, time: t, isHighLike: true });
     if (!highLikeRescueTimer) {
       highLikeRescueTimer = setTimeout(flushPendingHighLikeRescue, 150);
@@ -1730,9 +1902,7 @@
   let lastDmRenderedSliceIdx = -1;
 
   function scheduleDanmakuForCurrentTime() {
-    if (!settings.danmakuEnabled || !currentSnapshot || !currentSnapshot.cid) return;
-    // Never burn paid danmaku LLM calls in hidden background tabs or paused unstarted tabs
-    if (document.hidden) return;
+    if (!canRunDanmaku(danmakuGeneration) || !videoEl || videoEl.seeking || seekTimer) return;
     if (videoEl && videoEl.paused && videoEl.currentTime < 0.5 && !isEnabled) return;
 
     const dur =
@@ -1743,7 +1913,6 @@
     if (!targetSlices.length) return;
 
     const t = videoEl ? videoEl.currentTime : 0;
-    const playbackRate = Math.max(1, Math.min(3, Number(videoEl && videoEl.playbackRate) || 1));
     let idx = 0;
     for (let i = 0; i < targetSlices.length; i++) {
       if (t < targetSlices[i].nomEnd || targetSlices[i].isLast) {
@@ -1760,24 +1929,15 @@
     // 1. Current playing slice: ALWAYS start immediately (never blocked by ASR)
     ensureDanmakuSliceReady(idx);
 
-    // 2. Danmaku-only eager next-slice prefetch:
-    // As soon as we enter slice `idx` and slice `idx` is ready (no waiting for mid-slice!),
-    // immediately start loading slice `idx + 1` serially so it has the ENTIRE slice duration as runway!
-    // (Also fire if within 25s real time of slice end even if `idx` is somehow still busy.)
-    const curSlice = targetSlices[idx];
-    if (curSlice && idx + 1 < targetSlices.length) {
-      const curDone = danmakuManager.processedSlices.has(idx);
-      const remaining = curSlice.nomEnd - t;
-      const nearBoundary = remaining <= 25 * playbackRate;
-      const noOtherInflight = danmakuManager.inflightSlices.size === 0;
-      if ((curDone && noOtherInflight) || nearBoundary) {
-        ensureDanmakuSliceReady(idx + 1);
-      }
+    // 2. Respect the same prefetch window as subtitles, including zero.
+    if (idx + 1 < targetSlices.length && shouldLoadDanmakuSlice(targetSlices, idx + 1)) {
+      ensureDanmakuSliceReady(idx + 1);
     }
   }
 
   async function scheduleForCurrentTime(forceInit) {
-    if (!isEnabled) return;
+    if (!canScheduleSubtitles() || videoEl?.seeking || seekTimer) return;
+    const epoch = subtitleEpoch;
     if (initFailedMessage && !forceInit) return; // Prevent 350ms infinite retry loop on init error
     try {
       if (forceInit || !slices.length) {
@@ -1785,7 +1945,7 @@
           updateUiStatus('正在准备字幕来源与切片索引...');
         }
         const ok = await ensureSlicerInitialized();
-        if (!ok) return;
+        if (!ok || epoch !== subtitleEpoch || !canScheduleSubtitles() || videoEl?.seeking || seekTimer) return;
       }
     } catch (err) {
       updateUiStatus(err.message || String(err), true);
@@ -1808,16 +1968,16 @@
     }
 
     // Lazy prefetch: ONLY fetch the next slice when approaching the end of current slice!
-    const leadSec = Math.max(10, Math.min(120, Number(settings.prefetchLeadSeconds) || 50));
+    const leadSec = Math.max(0, Math.min(120, Number(settings.prefetchLeadSeconds ?? 15)));
     const remaining = curSlice.nomEnd - t;
-    if (remaining <= leadSec && idx + 1 < slices.length) {
+    if (leadSec > 0 && remaining <= leadSec && !videoEl?.paused && curSt?.status === 'ready' && idx + 1 < slices.length) {
       const nextSt = sliceStates.get(idx + 1);
       if (!nextSt || nextSt.status === 'idle') {
         ensureSliceReady(idx + 1);
       }
     }
 
-    if (prevIdx !== currentSliceIndex) {
+    if (prevIdx !== currentSliceIndex || forceInit) {
       updateUiStatus();
     }
   }
@@ -1827,13 +1987,10 @@
     isEnabled = next;
 
     if (!isEnabled) {
-      initPromise = null;
-      initFailedMessage = '';
-      inFlightSlices.clear();
+      stopSubtitleJobs();
       resumeOnNextVideoReady = false;
       overlay.renderCue(null);
       updateUiStatus('已暂停 AI 字幕调度');
-      safeSendMessage({ type: 'CANCEL_VIDEO_JOBS', sessionKey: currentVideoKey });
       return;
     }
 
@@ -1845,13 +2002,13 @@
       currentSnapshot &&
       pickBestOfficialTrack(currentSnapshot.officialSubtitles || [])
     );
-    if (!tCfg.apiKey && !hasAsrKey) {
+    if (!tCfg.apiKey && !hasAsrKey && settings.displayMode !== 'orig_only') {
       isEnabled = false;
       overlay.togglePanel(true);
       updateUiStatus('尚未配置 API Key，请点击「⚙ 设置」填写', true);
       return;
     }
-    if (!hasAsrKey && !hasOfficialNow && !settings.preferOfficialSubtitles) {
+    if (!hasAsrKey && !hasOfficialNow && !settings.preferOfficialSubtitles && settings.allowAsrFallback !== false) {
       isEnabled = false;
       overlay.togglePanel(true);
       updateUiStatus('尚未配置百炼 API Key，请点击「⚙ 设置」填写', true);
@@ -1859,6 +2016,7 @@
     }
 
     bindVideoElement();
+    if (settings.displayMode === 'hidden') updateUiStatus('已隐藏并暂停字幕，请切换显示模式');
     await scheduleForCurrentTime(true);
   }
 
@@ -1901,7 +2059,7 @@
   }
 
   function maybeAutoStart() {
-    if (!settings.autoStartWhenNoSubtitle || isEnabled) return;
+    if (!settings.autoStartWhenNoSubtitle || settings.allowAsrFallback === false || isEnabled) return;
     if (!settings.dashscopeApiKey || !settings.dashscopeApiKey.trim()) return;
     if (!currentVideoKey || autoStartAttemptedForVideo === currentVideoKey) return;
     if (currentSnapshot && currentSnapshot.hasOfficialSubtitles === false) {
@@ -1946,15 +2104,15 @@
 
   function resetVideoRuntimeState({ keepResumeFlag = false, newVideoKey = '', newCid = 0 } = {}) {
     clearSpaTimers();
-    if (highLikeRescueTimer) {
-      clearTimeout(highLikeRescueTimer);
-      highLikeRescueTimer = null;
-    }
-    pendingHighLikeRescue.clear();
     const prevVideoKey = currentVideoKey;
     const wasActive = isEnabled || resumeOnNextVideoReady;
     // ALWAYS clear runtime state & screen cues synchronously FIRST (never let an external error block cleanup!)
     sessionId++;
+    subtitleEpoch++;
+    checkpoints.clear();
+    clearTimeout(seekTimer);
+    seekTimer = null;
+    resetDanmakuJobs();
     currentVideoKey = newVideoKey;
     slicer = null;
     activeOfficialTrack = null;
@@ -2155,11 +2313,20 @@
     }
   }
 
-  // Listen to messages from Popup
+  // Messages from popup and translation worker
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || !msg.type) return false;
     (async () => {
       switch (msg.type) {
+        case 'SUBTITLE_BATCH_READY': {
+          const write = checkpoints.get(msg.runToken);
+          if (!write || msg.sessionKey !== currentVideoKey || inFlightSlices.get(msg.sliceIndex) !== msg.runToken) {
+            sendResponse({ stale: true });
+          } else {
+            sendResponse(await write(msg.index, msg.cues));
+          }
+          return;
+        }
         case 'POPUP_GET_STATUS': {
           let readyCount = 0;
           for (const st of sliceStates.values()) {
@@ -2183,13 +2350,7 @@
           return;
         }
         case 'POPUP_RETRANSLATE': {
-          if (currentVideoKey) {
-            await Cache.clearVideoTranslationCache(currentVideoKey);
-            sliceStates.clear();
-            rebuildMergedCues();
-            if (!isEnabled) isEnabled = true;
-            await scheduleForCurrentTime(true);
-          }
+          await retranslateVideo();
           sendResponse({ ok: true });
           return;
         }

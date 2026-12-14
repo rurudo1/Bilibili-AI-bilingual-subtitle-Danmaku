@@ -98,7 +98,7 @@ async function init() {
   els.displayMode.value = settings.displayMode || 'bilingual_trans_top';
   els.danmakuEnabled.checked = Boolean(settings.danmakuEnabled);
 
-  const hasKey = Boolean(settings.dashscopeApiKey && settings.dashscopeApiKey.trim());
+  const hasKey = Boolean(getEffectiveTranslateConfig(settings).apiKey) || settings.displayMode === 'orig_only';
   els.apiWarning.classList.toggle('hidden', hasKey);
 
   const tCfg = getEffectiveTranslateConfig(settings);
@@ -151,7 +151,7 @@ async function refreshUsage() {
     const totalTok = (u.totalPromptTokens || 0) + (u.totalOutputTokens || 0);
     const asrMin = ((u.asrSeconds || 0) / 60).toFixed(1);
     const estMark = u.hasEstimatedTokens ? ' (含估算)' : '';
-    els.budgetDetail.textContent = `翻译: ${formatK(totalTok)} tok${estMark} (入${formatK(u.totalPromptTokens)}/出${formatK(u.totalOutputTokens)}) · ASR: ${asrMin}分钟`;
+    els.budgetDetail.textContent = `翻译: ${formatK(totalTok)} tok${estMark} (入${formatK(u.totalPromptTokens)}/出${formatK(u.totalOutputTokens)}) · ASR: ${asrMin}分钟${u.hasUnpricedAsr ? '（未定价）' : ''}`;
   } catch {
     // Ignore
   }
