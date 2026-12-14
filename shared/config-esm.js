@@ -19,6 +19,7 @@ export const {
   getTargetLanguagePromptName,
   getEffectiveTranslateConfig,
   getEffectiveDanmakuTranslateConfig,
+  getActiveGlossary,
   mergeSettings,
   computeSimpleHash,
   getTranslateCacheSignature,

@@ -329,23 +329,15 @@ awsl|好可爱=Too cute, I died 😍
   };
 
   function getDefaultDanmakuStaticText(targetLang) {
-    return DEFAULT_DANMAKU_STATIC_PRESETS[targetLang] || DEFAULT_DANMAKU_STATIC_PRESETS.ko;
+    return DEFAULT_DANMAKU_STATIC_PRESETS[targetLang] || '';
   }
 
   function getDanmakuStaticDictForLang(settings, targetLang) {
     const lang = targetLang || (settings && settings.targetLanguage) || 'ko';
     const map = settings && settings.danmakuStaticDictByLang;
-    if (map && typeof map === 'object' && typeof map[lang] === 'string' && map[lang].trim()) {
-      return map[lang];
-    }
-    if (
-      settings &&
-      lang === (settings.targetLanguage || 'ko') &&
-      typeof settings.danmakuStaticDictText === 'string' &&
-      settings.danmakuStaticDictText.trim()
-    ) {
-      return settings.danmakuStaticDictText;
-    }
+    // An explicitly empty dictionary must stay empty. Never fall back to the
+    // scalar mirror here, since it may still refer to the previous language.
+    if (typeof map?.[lang] === 'string') return map[lang];
     return getDefaultDanmakuStaticText(lang);
   }
 
@@ -622,23 +614,29 @@ awsl|好可爱=Too cute, I died 😍
 
   function mergeSettings(stored) {
     const merged = Object.assign({}, DEFAULT_SETTINGS, stored || {});
-    if (!Array.isArray(merged.glossary)) {
-      merged.glossary = DEFAULT_SETTINGS.glossary.slice();
-    }
+    // The options editor mutates its rows. Keep the shipped examples immutable.
+    const glossary = Array.isArray(merged.glossary) ? merged.glossary : DEFAULT_SETTINGS.glossary;
+    merged.glossary = glossary.map(entry => ({ ...entry }));
     if (!merged.danmakuStaticDictByLang || typeof merged.danmakuStaticDictByLang !== 'object' || Array.isArray(merged.danmakuStaticDictByLang)) {
       merged.danmakuStaticDictByLang = {};
     } else {
       merged.danmakuStaticDictByLang = Object.assign({}, merged.danmakuStaticDictByLang);
     }
-    // Seamlessly migrate single-string danmakuStaticDictText into per-language storage
+    // Only a legacy profile without a language map needs scalar migration.
     const activeLang = merged.targetLanguage || 'ko';
-    if (
-      !merged.danmakuStaticDictByLang[activeLang] &&
-      typeof merged.danmakuStaticDictText === 'string' &&
-      merged.danmakuStaticDictText.trim()
-    ) {
-      merged.danmakuStaticDictByLang[activeLang] = merged.danmakuStaticDictText;
+    const dicts = merged.danmakuStaticDictByLang;
+    if (!Object.keys(dicts).length && typeof stored?.danmakuStaticDictText === 'string') {
+      dicts[activeLang] = stored.danmakuStaticDictText;
     }
+    // Repair only exact stock copies left by the old quick switch. Keep edits.
+    for (const [lang, text] of Object.entries(dicts)) {
+      if (text !== getDefaultDanmakuStaticText(lang) && Object.values(DEFAULT_DANMAKU_STATIC_PRESETS).includes(text)) {
+        delete dicts[lang];
+      }
+    }
+    const activeText = getDanmakuStaticDictForLang(merged, activeLang);
+    dicts[activeLang] = activeText;
+    merged.danmakuStaticDictText = activeText;
     // Only replace exact legacy stock templates. Keep custom prompts and saved batch settings.
     if (merged.systemPrompt === LEGACY_V1_SYSTEM_PROMPT || merged.systemPrompt === LEGACY_SHORT_SYSTEM_PROMPT) {
       merged.systemPrompt = DEFAULT_SYSTEM_PROMPT;
@@ -665,14 +663,30 @@ awsl|好可爱=Too cute, I died 😍
     return (hash >>> 0).toString(16);
   }
 
-  function getTranslateCacheSignature(settings, videoTitle) {
-    const tCfg = getEffectiveTranslateConfig(settings);
-    const activeGlossary = (settings.glossary || [])
-      .filter((g) => g && g.enabled && g.source && g.target)
-      .filter((g) => !g.scope || (videoTitle || '').toLowerCase().includes(g.scope.toLowerCase()))
+  function getActiveGlossary(settings, videoMeta) {
+    const haystack = [videoMeta?.title, videoMeta?.owner, videoMeta?.desc].join(' ').toLowerCase();
+    return (settings.glossary || []).filter(g => {
+      if (!g || g.enabled === false || !g.source || !g.target) return false;
+      const scope = String(g.scope || '').trim();
+      // Only the three unedited Korean examples are language-specific.
+      if (settings.targetLanguage !== 'ko' && !scope && DEFAULT_SETTINGS.glossary.some(
+        stock => g.id === stock.id && g.source === stock.source && g.target === stock.target
+      )) return false;
+      return !scope || scope.toLowerCase().split(/[,，|]/)
+        .some(keyword => keyword.trim() && haystack.includes(keyword.trim()));
+    });
+  }
+
+  function glossarySignature(settings, videoTitle, videoMeta) {
+    const terms = getActiveGlossary(settings, { ...videoMeta, title: videoTitle ?? videoMeta?.title })
       .map((g) => `${g.source}=${g.target}`)
       .sort()
       .join('|');
+    return settings.onlyMatchedGlossary === false && terms ? 'all::' + terms : terms;
+  }
+
+  function getTranslateCacheSignature(settings, videoTitle, videoMeta) {
+    const tCfg = getEffectiveTranslateConfig(settings);
     return computeSimpleHash(
       [
         settings.targetLanguage,
@@ -682,31 +696,32 @@ awsl|好可爱=Too cute, I died 😍
         settings.contextLines,
         settings.systemPrompt,
         settings.userPrompt,
-        activeGlossary
+        glossarySignature(settings, videoTitle, videoMeta)
       ].join('::')
     );
   }
 
   function getAsrCacheSignature(settings) {
-    return computeSimpleHash(
-      [
-        settings.asrModel,
-        settings.asrLanguage,
-        settings.firstSliceSeconds,
-        settings.sliceSeconds,
-        settings.sliceOverlapSeconds
-      ].join('::')
-    );
+    const fields = [
+      settings.asrModel,
+      settings.asrLanguage,
+      settings.firstSliceSeconds,
+      settings.sliceSeconds,
+      settings.sliceOverlapSeconds
+    ];
+    // Preserve existing cache hits with the default recognition parameters.
+    const extra = (settings.asrExtraParamsJson || '').trim();
+    const endpoint = getDashScopeBaseUrl(settings);
+    const maxChars = Number(settings.maxSentenceChars) || DEFAULT_SETTINGS.maxSentenceChars;
+    if (settings.asrEnableWords === false || settings.asrEnableItn === false || extra ||
+        endpoint !== getDashScopeBaseUrl(DEFAULT_SETTINGS) || maxChars !== DEFAULT_SETTINGS.maxSentenceChars) {
+      fields.push(endpoint, settings.asrEnableWords, settings.asrEnableItn, maxChars, extra);
+    }
+    return computeSimpleHash(fields.join('::'));
   }
 
-  function getDanmakuCacheSignature(settings, videoTitle) {
+  function getDanmakuCacheSignature(settings, videoTitle, videoMeta) {
     const tCfg = getEffectiveDanmakuTranslateConfig(settings);
-    const activeGlossary = (settings.glossary || [])
-      .filter((g) => g && g.enabled && g.source && g.target)
-      .filter((g) => !g.scope || (videoTitle || '').toLowerCase().includes(g.scope.toLowerCase()))
-      .map((g) => `${g.source}=${g.target}`)
-      .sort()
-      .join('|');
     return computeSimpleHash(
       [
         settings.targetLanguage,
@@ -721,7 +736,7 @@ awsl|好可爱=Too cute, I died 😍
         getDanmakuStaticDictForLang(settings, settings.targetLanguage),
         settings.danmakuSystemPrompt,
         settings.danmakuUserPrompt,
-        activeGlossary
+        glossarySignature(settings, videoTitle, videoMeta)
       ].join('::')
     );
   }
@@ -744,6 +759,7 @@ awsl|好可爱=Too cute, I died 😍
     getTargetLanguagePromptName,
     getEffectiveTranslateConfig,
     getEffectiveDanmakuTranslateConfig,
+    getActiveGlossary,
     mergeSettings,
     computeSimpleHash,
     getTranslateCacheSignature,
