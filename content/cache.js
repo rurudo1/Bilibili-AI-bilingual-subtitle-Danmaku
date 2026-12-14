@@ -28,8 +28,19 @@
           dmStore.createIndex('videoKey', 'videoKey', { unique: false });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error('IndexedDB 打开失败'));
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        db.onclose = () => { dbPromise = null; };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        reject(req.error || new Error('IndexedDB 打开失败'));
+      };
     });
     return dbPromise;
   }
@@ -51,9 +62,11 @@
       (db) =>
         new Promise((resolve, reject) => {
           const tx = db.transaction(storeName, 'readwrite');
-          const req = tx.objectStore(storeName).put(value);
-          req.onsuccess = () => resolve(true);
-          req.onerror = () => reject(req.error);
+          // A successful put can still be rolled back (e.g. storage quota).
+          // Only a committed final slice may replace its recovery checkpoint.
+          tx.objectStore(storeName).put(value);
+          tx.oncomplete = () => resolve(true);
+          tx.onabort = () => reject(tx.error);
         })
     );
   }

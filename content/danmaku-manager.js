@@ -167,31 +167,22 @@
     return map;
   }
 
-  function matchGlossaryScope(entryScope, videoMeta) {
-    const s = (entryScope || '').trim();
-    if (!s) return true;
-    const hay = `${(videoMeta && videoMeta.title) || ''} ${(videoMeta && videoMeta.owner) || ''} ${(videoMeta && videoMeta.desc) || ''}`.toLowerCase();
-    return s
-      .split(/[,，|]/)
-      .map((k) => k.trim().toLowerCase())
-      .filter(Boolean)
-      .some((k) => hay.includes(k));
+  function buildGlossaryIndex(settings, videoMeta) {
+    const index = new Map();
+    for (const g of globalScope.BiliQwenConfig.getActiveGlossary(settings, videoMeta)) {
+      const key = String(g.source).trim().toLowerCase();
+      if (key && !index.has(key)) index.set(key, String(g.target).trim());
+    }
+    return index;
   }
 
   function lookupGlossaryExact(rawText, glossary, videoMeta) {
-    if (!Array.isArray(glossary) || glossary.length === 0) return null;
-    const t = String(rawText || '').trim();
-    if (!t) return null;
-    const norm = t.toLowerCase().replace(/[!！?？。.~～]+$/g, '');
-    for (const g of glossary) {
-      if (!g || g.enabled === false || !g.source || !g.target) continue;
-      if (!matchGlossaryScope(g.scope, videoMeta)) continue;
-      const srcNorm = String(g.source).trim().toLowerCase();
-      if (srcNorm === t.toLowerCase() || srcNorm === norm) {
-        return String(g.target).trim();
-      }
-    }
-    return null;
+    const index = Array.isArray(glossary)
+      ? buildGlossaryIndex({ glossary, targetLanguage: 'ko' }, videoMeta)
+      : glossary;
+    if (!index?.size) return null;
+    const text = String(rawText || '').trim().toLowerCase();
+    return index.get(text) || index.get(text.replace(/[!！?？。.~～]+$/g, '')) || null;
   }
 
   function lookupStaticDanmaku(rawText, targetLang, customDictText) {
@@ -199,12 +190,10 @@
     if (!t) return null;
 
     // 1. Check user-editable 0-Token dictionary first
-    const defaultText =
-      globalScope.BiliQwenConfig && typeof globalScope.BiliQwenConfig.getDefaultDanmakuStaticText === 'function'
-        ? globalScope.BiliQwenConfig.getDefaultDanmakuStaticText(targetLang)
-        : '';
     const dictMap = parseStaticDictText(
-      typeof customDictText === 'string' && customDictText.trim() ? customDictText : defaultText
+      typeof customDictText === 'string'
+        ? customDictText
+        : globalScope.BiliQwenConfig?.getDefaultDanmakuStaticText?.(targetLang) || ''
     );
     const lower = t.toLowerCase();
     const norm = lower.replace(/[!！?？。.~～]+$/g, '');
@@ -212,6 +201,7 @@
     if (norm && dictMap.has(norm)) return dictMap.get(norm);
 
     // 2. Repeated laughter / 666 / 2333 regex shortcuts
+    if (!['ko', 'ja', 'en'].includes(targetLang)) return null;
     if (/^[0-9\s.,?!！？。，…~\-_=+*/\\|()（）\[\]【】♥♡❤✨🔥👍👏😂🤣😭]+$/.test(t)) {
       if (/^6{3,}$/.test(t)) {
         return targetLang === 'ko' ? '대박ㅋㅋ (666)' : targetLang === 'ja' ? 'すごい(666)' : 'Awesome (666)';
@@ -360,7 +350,8 @@
       this.segmentWbiRanges = new Map(); // segIndex -> Array<[startSec, endSec]>
       this.segmentHasFullFallback = new Set(); // segIndex where full 6-min non-WBI seg.so was merged
       this.segmentSources = new Map(); // segIndex -> 'bridge_wbi' | 'direct_fallback' | 'merged'
-      this.segLoading = new Map();
+      this.videoEpoch = 0;
+      this.segmentController = null;
       this.segFallbackLoading = new Map();
       this.translations = new Map(); // origText -> translatedText
       this.translatedEvents = []; // sorted [{ time, text, trans, color }]
@@ -385,14 +376,21 @@
     }
 
     resetForVideo(cid) {
+      this.videoEpoch++;
+      this.segmentController?.abort();
+      this.segmentController = null;
       this.cid = Number(cid) || 0;
       this.segments.clear();
       this.segmentElemIds.clear();
       this.segmentWbiRanges.clear();
       this.segmentHasFullFallback.clear();
       this.segmentSources.clear();
-      this.segLoading.clear();
       this.segFallbackLoading.clear();
+      this.clearTranslations();
+    }
+
+    clearTranslations() {
+      this.refreshNodes = true;
       this.translations.clear();
       this.translatedEvents = [];
       this.processedSlices.clear();
@@ -515,7 +513,7 @@
         maxAddedTime: idx * 360
       };
       if (!base64) return emptyRes;
-      if (this.cid && Number(cid) !== this.cid) return emptyRes;
+      if (!this.cid || Number(cid) !== this.cid) return emptyRes;
       try {
         const elems = decodeDmSegMobileReply(base64ToUint8Array(base64));
         return this.mergeElemsIntoSegment(idx, elems, 'bridge_wbi', meta);
@@ -527,7 +525,8 @@
 
     async fetchSegmentIfNeeded(segIndex, requestFromBridge, rangeStartSec, rangeEndSec) {
       const idx = Math.max(1, Number(segIndex) || 1);
-      if (!this.cid) return [];
+      const { cid, videoEpoch } = this;
+      if (!cid) return [];
       const reqStart = Number.isFinite(rangeStartSec) ? Math.max(rangeStartSec, (idx - 1) * 360) : (idx - 1) * 360;
       const reqEnd = Number.isFinite(rangeEndSec) ? Math.min(rangeEndSec, idx * 360) : idx * 360;
 
@@ -540,19 +539,19 @@
         const ingestBridgeResp = (resp) => {
           if (!resp) return false;
           if (typeof resp === 'string') {
-            this.ingestCapturedSegment(this.cid, idx, resp, {});
+            this.ingestCapturedSegment(cid, idx, resp, {});
             return true;
           }
           if (Array.isArray(resp.chunks) && resp.chunks.length > 0) {
             for (const ch of resp.chunks) {
               if (ch && ch.base64) {
-                this.ingestCapturedSegment(this.cid, idx, ch.base64, ch);
+                this.ingestCapturedSegment(cid, idx, ch.base64, ch);
               }
             }
             return true;
           }
           if (resp.base64) {
-            this.ingestCapturedSegment(this.cid, idx, resp.base64, {});
+            this.ingestCapturedSegment(cid, idx, resp.base64, {});
             return true;
           }
           return false;
@@ -561,12 +560,14 @@
         const tries = idx === 1 && !this.segments.has(idx) ? 3 : 1;
         for (let t = 0; t < tries; t++) {
           if (this.isRangeCoveredByWbi(idx, reqStart, reqEnd)) break;
-          const resp = await requestFromBridge(this.cid, idx);
+          const resp = await requestFromBridge(cid, idx);
+          if (videoEpoch !== this.videoEpoch) return [];
           if (ingestBridgeResp(resp) && this.isRangeCoveredByWbi(idx, reqStart, reqEnd)) {
             return this.segments.get(idx) || [];
           }
           if (t + 1 < tries && !this.segments.has(idx)) {
             await new Promise((r) => setTimeout(r, 350));
+            if (videoEpoch !== this.videoEpoch) return [];
           }
         }
       }
@@ -587,23 +588,29 @@
 
       const promise = (async () => {
         try {
-          const url = `https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=${encodeURIComponent(this.cid)}&segment_index=${idx}`;
-          const res = await fetch(url, { credentials: 'include' });
+          const url = `https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=${encodeURIComponent(cid)}&segment_index=${idx}`;
+          this.segmentController ??= new AbortController();
+          const res = await fetch(url, { credentials: 'include', signal: this.segmentController.signal });
+          if (videoEpoch !== this.videoEpoch) return [];
           if (!res.ok) return this.segments.get(idx) || [];
           const buf = await res.arrayBuffer();
+          if (videoEpoch !== this.videoEpoch) return [];
           const elems = decodeDmSegMobileReply(new Uint8Array(buf));
           this.mergeElemsIntoSegment(idx, elems, 'direct_fallback', {});
           return this.segments.get(idx) || [];
         } catch (err) {
+          if (videoEpoch !== this.videoEpoch) return [];
           console.warn(`[BiliQwen] 获取弹幕分段 ${idx} 失败:`, err);
           return this.segments.get(idx) || [];
-        } finally {
-          this.segFallbackLoading.delete(idx);
         }
       })();
 
       this.segFallbackLoading.set(idx, promise);
-      return promise;
+      try {
+        return await promise;
+      } finally {
+        if (this.segFallbackLoading.get(idx) === promise) this.segFallbackLoading.delete(idx);
+      }
     }
 
     hasAllSegmentsLoaded(startSec, endSec) {
@@ -623,11 +630,13 @@
       // Bilibili seg.so splits every 360s (6 minutes), 1-based index
       const firstSeg = Math.max(1, Math.floor(startSec / 360) + 1);
       const lastSeg = Math.max(firstSeg, Math.floor(Math.max(startSec, endSec - 0.01) / 360) + 1);
+      const videoEpoch = this.videoEpoch;
       const all = [];
       for (let s = firstSeg; s <= lastSeg; s++) {
         const segStart = Math.max(startSec, (s - 1) * 360);
         const segEnd = Math.min(endSec, s * 360);
         const list = await this.fetchSegmentIfNeeded(s, requestFromBridge, segStart, segEnd);
+        if (videoEpoch !== this.videoEpoch) return [];
         for (const dm of list) {
           if (dm.time >= startSec && dm.time < endSec) {
             all.push(dm);
@@ -647,6 +656,7 @@
     selectCandidatesForSlice(danmakus, settings, videoMeta) {
       const maxPerSec = Math.max(0.2, Math.min(6, Number(settings.danmakuMaxPerSec) || 1.5));
       const minWeight = Math.max(1, Math.min(10, Number(settings.danmakuMinWeight) || 1));
+      const glossary = buildGlossaryIndex(settings, videoMeta);
       const useStatic = settings.danmakuUseStaticDict !== false;
       const targetLang = settings.targetLanguage || 'ko';
       const activeDictText =
@@ -681,7 +691,7 @@
           }
         }
         // 2. Glossary exact-match 0-token shortcut (whole danmaku equals a Glossary term)
-        const glossaryHit = lookupGlossaryExact(dm.content, settings.glossary, videoMeta);
+        const glossaryHit = lookupGlossaryExact(dm.content, glossary);
         if (glossaryHit) {
           this.setTranslation(dm.content, glossaryHit);
           if (isHigh) highLikeStaticEvents.push(dm);
@@ -829,28 +839,39 @@
       this.decorateExistingDomDanmakus();
     }
 
-    mount(hostEl, settings) {
+    mount(hostEl, settings, videoMeta = null) {
+      const wasEnabled = this.enabled;
+      const prevMode = this.displayMode;
+      if (this.lastSettings && this.lastSettings.targetLanguage !== settings?.targetLanguage && !this.refreshNodes) {
+        this.clearTranslations();
+      }
+      if (this.lastSettings !== settings || this.videoMeta !== videoMeta || this.refreshNodes) {
+        this.glossary = buildGlossaryIndex(settings || {}, videoMeta);
+        this.videoMeta = videoMeta;
+      }
       this.hostEl = hostEl;
-      this.lastSettings = settings || null;
-      this.enabled = Boolean(settings && settings.danmakuEnabled);
-      this.displayMode = (settings && settings.danmakuDisplayMode) || 'both';
+      this.lastSettings = settings;
+      this.enabled = Boolean(settings?.danmakuEnabled);
+      this.displayMode = settings?.danmakuDisplayMode || 'both';
 
       if (this.hostEl && (!this.panelEl || !this.hostEl.contains(this.panelEl))) {
+        this.panelEl?.remove();
         this.panelEl = document.createElement('div');
         this.panelEl.className = 'bq-dm-panel';
         this.hostEl.appendChild(this.panelEl);
+        this.refreshNodes = true;
       }
 
       this.syncPanelVisibility();
-      if (this.enabled) {
-        this.startDomObserver();
-        if (this.displayMode !== 'inline' && this.displayMode !== 'both') {
-          this.stripInlineDecorations();
-        }
-      } else {
-        this.stopDomObserver();
+      if (wasEnabled && (!this.enabled || prevMode !== this.displayMode)) {
         this.stripInlineDecorations();
         this.clearPanelFeed();
+        this.refreshNodes = true;
+      }
+      if (this.enabled) {
+        this.startDomObserver();
+      } else {
+        this.stopDomObserver();
       }
     }
 
@@ -896,9 +917,11 @@
       // For modern bpx-player pooled nodes, clean up when hidden/recycled
       const isModernPoolNode =
         node.classList.contains('bili-danmaku-x-dm') || node.classList.contains('bili-danmaku-x-high');
-      if (isModernPoolNode && !node.classList.contains('bili-danmaku-x-show')) {
-        const oldSpan = node.querySelector('.bq-dm-inline-trans');
-        if (oldSpan) oldSpan.remove();
+      const visible = !isModernPoolNode || node.classList.contains('bili-danmaku-x-show');
+      const origText = visible ? extractCleanDanmakuText(node) : '';
+      const existingSpan = node.querySelector('.bq-dm-inline-trans');
+      if (!origText) {
+        existingSpan?.remove();
         delete node.dataset.bqDmOrig;
         delete node.dataset.bqPanelPushed;
         return;
@@ -907,11 +930,6 @@
       this.domSyncActive = true;
       this.lastDomSyncMs = Date.now();
 
-      // Extract clean original text excluding icons, like counters, "+1" badges, UP tags, and our own span
-      const origText = extractCleanDanmakuText(node);
-      if (!origText) return;
-
-      const existingSpan = node.querySelector('.bq-dm-inline-trans');
       let trans = this.getTranslation(origText);
       if (!trans && this.lastSettings && this.lastSettings.danmakuUseStaticDict !== false) {
         const targetLang = this.lastSettings.targetLanguage || 'ko';
@@ -923,14 +941,15 @@
         trans = lookupStaticDanmaku(origText, targetLang, dictText);
         if (trans) this.setTranslation(origText, trans);
       }
-      if (!trans && this.lastSettings && Array.isArray(this.lastSettings.glossary)) {
-        trans = lookupGlossaryExact(origText, this.lastSettings.glossary, null);
+      if (!trans) {
+        trans = lookupGlossaryExact(origText, this.glossary);
         if (trans) this.setTranslation(origText, trans);
       }
 
       if (!trans) {
         if (existingSpan) existingSpan.remove();
         delete node.dataset.bqDmOrig;
+        delete node.dataset.bqPanelPushed;
         // Live insurance: if a thumbs-up high-like danmaku appears on screen without a translation yet,
         // request an immediate deduplicated micro-batch rescue so it pops in while still visible (~4-5s)!
         if (
@@ -965,7 +984,7 @@
         return;
       }
 
-      if (node.dataset.bqDmOrig === origText && existingSpan) return;
+      if (node.dataset.bqDmOrig === origText && existingSpan?.textContent === ' · ' + trans) return;
 
       node.dataset.bqDmOrig = origText;
       if (existingSpan) {
@@ -993,61 +1012,46 @@
     }
 
     stripInlineDecorations() {
-      document.querySelectorAll('.bq-dm-inline-trans').forEach((el) => {
-        if (el.parentElement) delete el.parentElement.dataset.bqDmOrig;
-        el.remove();
+      document.querySelectorAll?.('.bq-dm-inline-trans').forEach(el => el.remove());
+      document.querySelectorAll?.('[data-bq-dm-orig], [data-bq-panel-pushed]').forEach(node => {
+        delete node.dataset.bqDmOrig;
+        delete node.dataset.bqPanelPushed;
       });
     }
 
     startDomObserver() {
       const wrap = this.findDanmakuWrap();
-      if (!wrap) return;
-      if (this.observer && this.observedContainer === wrap) return;
+      if (this.observer && this.observedContainer === wrap) {
+        if (this.refreshNodes) this.decorateExistingDomDanmakus();
+        this.refreshNodes = false;
+        return;
+      }
 
       this.stopDomObserver();
+      if (!wrap) return;
       this.observedContainer = wrap;
       this.observer = new MutationObserver((mutations) => {
         if (!this.enabled) return;
+        // A pooled node may be shown, populated and styled in the same frame.
+        const changed = new Set();
         for (const m of mutations) {
-          if (m.type === 'attributes' && m.attributeName === 'class') {
-            if (this.isDanmakuNode(m.target)) {
-              this.decorateSingleNode(m.target);
-            }
-          } else if (m.type === 'childList') {
-            const targetDm =
-              m.target && m.target.nodeType === 1
-                ? m.target.closest(DM_NODE_SELECTOR)
-                : null;
-            if (targetDm) {
-              // Bilibili updated text child inside an existing pooled danmaku node
-              let onlyOurSpan = m.addedNodes.length > 0;
-              for (const a of m.addedNodes) {
-                if (!(a.nodeType === 1 && a.classList && a.classList.contains('bq-dm-inline-trans'))) {
-                  onlyOurSpan = false;
-                  break;
-                }
-              }
-              if (!onlyOurSpan) {
-                this.decorateSingleNode(targetDm);
-              }
-            }
+          const target = m.type === 'characterData' ? m.target.parentElement : m.target;
+          if (!target || target.closest('.bq-dm-inline-trans')) continue;
+          if (m.type === 'childList') {
+            const nodes = [...m.addedNodes, ...m.removedNodes];
+            if (nodes.every(n => n.classList?.contains('bq-dm-inline-trans'))) continue;
             for (const added of m.addedNodes) {
-              if (added.nodeType === 1) {
-                if (this.isDanmakuNode(added)) {
-                  this.decorateSingleNode(added);
-                } else if (!added.classList.contains('bq-dm-inline-trans')) {
-                  const inner = added.querySelectorAll && added.querySelectorAll(DM_NODE_SELECTOR);
-                  if (inner && inner.length) inner.forEach((n) => this.decorateSingleNode(n));
-                }
-              }
-            }
-          } else if (m.type === 'characterData' && m.target && m.target.parentElement) {
-            const parent = m.target.parentElement;
-            if (!parent.classList.contains('bq-dm-inline-trans')) {
-              const dmNode = parent.closest(DM_NODE_SELECTOR);
-              if (dmNode) this.decorateSingleNode(dmNode);
+              if (added.nodeType !== 1) continue;
+              if (this.isDanmakuNode(added)) changed.add(added);
+              else added.querySelectorAll(DM_NODE_SELECTOR).forEach(n => changed.add(n));
             }
           }
+          // A nested high-like label belongs to the outer pooled danmaku.
+          const dm = target.closest('.bili-danmaku-x-dm') || target.closest(DM_NODE_SELECTOR);
+          if (dm) changed.add(dm);
+        }
+        for (const node of changed) {
+          if (wrap.contains(node)) this.decorateSingleNode(node);
         }
       });
 
@@ -1059,6 +1063,7 @@
         attributeFilter: ['class']
       });
       this.decorateExistingDomDanmakus();
+      this.refreshNodes = false;
     }
 
     stopDomObserver() {
@@ -1154,8 +1159,7 @@
 
     onTimeUpdate(currentTime) {
       if (!this.enabled) return;
-      if (!this.observer) this.startDomObserver();
-      this.decorateExistingDomDanmakus();
+      if (!this.observer || !this.observedContainer?.isConnected) this.startDomObserver();
 
       if (this.displayMode !== 'panel' && this.displayMode !== 'both') return;
       if (!this.panelEl) return;
@@ -1167,7 +1171,7 @@
         currentTime > this.lastPanelTime + 2.5;
 
       if (jumped) {
-        this.clearPanelFeed();
+        if (this.lastPanelTime >= 0) this.clearPanelFeed();
         this.syncPanelCursorToTime(Math.max(0, currentTime - 0.5));
       }
       this.lastPanelTime = currentTime;
