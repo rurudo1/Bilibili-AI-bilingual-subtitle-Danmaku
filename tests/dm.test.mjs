@@ -155,3 +155,64 @@ test('ordinary selection respects fractional per-second rates and preserves high
     assert.ok(llmItems.some(d => d.isHighLike));
   }
 });
+
+test('switching videos discards stale bridge chunks and stops the old range scan', async () => {
+  const {app} = setup();
+  app.atob = atob;
+  const m = new app.BiliQwenDanmaku.BiliDanmakuManager();
+  m.resetForVideo(1);
+  let finish, calls = 0;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const old = m.getDanmakusInRange(0, 400, () => { calls++; return pending; });
+  m.resetForVideo(2);
+  finish({chunks: [{base64: 'CgM6AXg=', isPartial: false}]});
+  assert.equal((await old).length, 0);
+  assert.equal(calls, 1);
+  assert.equal(m.segments.size, 0);
+});
+
+test('stale segment bodies cannot replace a new pending request after A → B → A', async () => {
+  const {app} = setup();
+  app.AbortController = AbortController;
+  const m = new app.BiliQwenDanmaku.BiliDanmakuManager();
+  const bodies = [];
+  app.fetch = async (url, {signal}) => ({
+    ok: true, arrayBuffer: () => new Promise(resolve => bodies.push({signal, resolve}))
+  });
+  m.resetForVideo(1);
+  const old = m.getDanmakusInRange(0, 10);
+  await tick();
+  m.resetForVideo(2);
+  m.resetForVideo(1);
+  const fresh = m.getDanmakusInRange(0, 10);
+  assert.equal(bodies[0].signal.aborted, true);
+  bodies[0].resolve(new Uint8Array([10, 3, 58, 1, 120]).buffer);
+  assert.equal((await old).length, 0);
+  assert.equal(m.hasAllSegmentsLoaded(0, 10), false);
+  const shared = m.getDanmakusInRange(0, 10);
+  await tick();
+  assert.equal(bodies.length, 2);
+  bodies[1].resolve(new Uint8Array([10, 3, 58, 1, 121]).buffer);
+  assert.equal((await fresh)[0].content, 'y');
+  assert.equal((await shared)[0].content, 'y');
+});
+
+test('normal playback skips full DOM rescans and translation reset clears panel-only marks', () => {
+  const {app, manager} = setup();
+  const node = { dataset: { bqPanelPushed: '旧弹幕' } };
+  app.document.querySelectorAll = selector => selector.includes('data-bq-panel-pushed') ? [node] : [];
+  manager.enabled = true;
+  manager.observedContainer = {isConnected: true};
+  manager.observer = {};
+  manager.panelEl = {dataset: {}};
+  manager.panelQueue.push({text: '旧弹幕', addedAtMs: Date.now()});
+  manager.setTranslation('旧弹幕', 'old');
+  let scans = 0;
+  manager.decorateExistingDomDanmakus = () => scans++;
+  for (let i = 0; i < 60; i++) manager.onTimeUpdate(i / 4);
+  assert.equal(scans, 0);
+  manager.clearTranslations();
+  assert.equal(manager.getTranslation('旧弹幕'), null);
+  assert.equal(manager.panelQueue.length, 0);
+  assert.equal(node.dataset.bqPanelPushed, undefined);
+});

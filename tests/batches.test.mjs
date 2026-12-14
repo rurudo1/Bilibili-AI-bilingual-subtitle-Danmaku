@@ -113,6 +113,74 @@ test('batch size honors 1 and caps at 80; missing lines alone are retried', asyn
   assert.deepEqual(translated.map(r => r.trans), cues(5).map(row => 'T-' + row.text));
 });
 
+test('explicit IDs override position and only complete 1..N replies are shifted', async () => {
+  for (const offset of [0, 1]) {
+    handler = rows => response(rows.reverse().map(({ id, text }) => ({ id: String(id + offset), text })));
+    const translated = await run(3, { batchSize: 3 });
+    assert.deepEqual(translated.map(c => c.trans), ['T-line-0', 'T-line-1', 'T-line-2']);
+  }
+  handler = rows => response(rows.slice(1).map(row => ({ ...row, id: row.id + 1 })));
+  const ambiguous = await run(3, { batchSize: 3 });
+  assert.ok(ambiguous.every(row => row.missing && row.trans === ''));
+  assert.equal(requests.length, 3);
+});
+
+test('duplicate, empty, invalid and absent IDs do not shift numbered translations', async () => {
+  const rows = [
+    { id: 0, text: 'correct' }, { id: 1, text: 'a' }, { id: 1, text: 'b' },
+    { id: 2, text: ' ' }, { id: null, text: 'incorrect' }, { text: 'no ID' }, { id: 72, text: 'bad' }
+  ];
+  handler = (_, __, call) => Response.json({ choices: [{ message: {
+    content: JSON.stringify(call === 1 ? rows : [])
+  } }] });
+  const translated = await run(7, { batchSize: 7 });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].rows.map(c => c.text), cues(7).slice(1).map(c => c.text));
+  assert.equal(translated[0].trans, 'correct');
+  assert.ok(translated.slice(1).every(c => c.missing && c.trans === ''));
+});
+
+test('legacy response formats preserve numbering and never shift a short positional list', async () => {
+  for (const content of ['["A","B"]', '{"2":"B","1":"A"}', '1. A\n2. B', '[{"id":1,"text":"B"},{"id":0,"text":"A"']) {
+    handler = () => Response.json({ choices: [{ message: { content } }] });
+    assert.deepEqual((await run(2)).map(row => row.trans), ['A', 'B']);
+  }
+  handler = () => Response.json({ choices: [{ message: { content: '["B"]' } }] });
+  assert.ok((await run(2)).every(row => row.missing));
+});
+
+test('connection checks reject a successful HTTP response without a translation', async () => {
+  handler = () => response([]);
+  await assert.rejects(testTranslateConnection(settings()), /字幕译文/);
+  await assert.rejects(testDanmakuConnection(settings()), /弹幕译文/);
+});
+
+test('one gap is retried once and an incomplete checkpoint resumes at just that line', async () => {
+  const completedBatches = [];
+  const options = { completedBatches, onBatchComplete(i, chunk) { completedBatches[i] = chunk; } };
+  handler = (rows, _, call) => response(call === 1 ? rows.filter(row => row.id !== 2) : []);
+  const translated = await run(5, { batchSize: 5 }, options);
+  assert.deepEqual(translated[2], { ...cues(5)[2], missing: true, trans: '' });
+  assert.equal(requests.length, 2);
+  handler = response;
+  const resumed = await run(5, { batchSize: 5 }, options);
+  assert.deepEqual(requests.slice(1).map(r => r.rows), [[{ id: 0, text: 'line-2' }], [{ id: 0, text: 'line-2' }]]);
+  assert.deepEqual(resumed.map(c => c.trans), cues(5).map(c => 'T-' + c.text));
+});
+
+test('a failed retry preserves translated lines, including unchanged proper names', async () => {
+  const completedBatches = [];
+  handler = (rows, _, call) => call === 1
+    ? Response.json({ choices: [{ message: { content: JSON.stringify([rows[0]]) } }] })
+    : new Response('failure', { status: 500 });
+  const options = { completedBatches, onBatchComplete(i, chunk) { completedBatches[i] = chunk; } };
+  await assert.rejects(run(2, {}, options), /500/);
+  handler = response;
+  const resumed = await run(2, {}, options);
+  assert.deepEqual(requests[2].rows, [{ id: 0, text: 'line-1' }]);
+  assert.deepEqual(resumed.map(c => c.trans), ['line-0', 'T-line-1']);
+});
+
 test('cancelled checkpoints cannot launch a following request', async () => {
   const controller = new AbortController();
   await assert.rejects(run(6, { translateConcurrency: 1 }, {
