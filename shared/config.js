@@ -122,7 +122,16 @@ Nearby Video Subtitles (context of what is happening right now, do NOT translate
 Bilibili Danmaku to translate into {{target_lang}} (JSON array):
 {{danmaku_json}}`;
 
-  const LEGACY_V2_SYSTEM_PROMPT = `You are an expert Bilibili video subtitle localizer translating into {{target_lang}}.
+  const LEGACY_SHORT_SYSTEM_PROMPT = `Translate Bilibili subtitles into concise, natural {{target_lang}}. Match the tone and slang, follow the glossary, preserve names, code and placeholders, and fix only obvious ASR errors. Return one translation per id in order. Output JSON only: {"translations":[{"id":0,"text":"..."}]}`;
+
+  const LEGACY_SHORT_USER_PROMPT = `Title: {{video_title}}
+Glossary: {{glossary}}
+Context (reference only):
+{{context}}
+Subtitles:
+{{subtitles_json}}`;
+
+  const DEFAULT_SYSTEM_PROMPT = `You are an expert Bilibili video subtitle localizer translating into {{target_lang}}.
 
 [Core Execution Rules]
 - Treat each item in the input subtitle array as a timed translation unit while using the batch lines and read-only previous context to resolve pronouns, jokes, callbacks, and unmistakable ASR homophone typos.
@@ -148,7 +157,7 @@ Bilibili Danmaku to translate into {{target_lang}} (JSON array):
   * For proper nouns not in the Glossary: choose the single most established, authoritative translation in the {{target_lang}} community. Do NOT invent decorative synonyms across different lines.
   * If a niche term, gamer slang, or acronym has no widely accepted {{target_lang}} counterpart, RETAIN THE ORIGINAL CAPITALIZED/ENGLISH FORM instead of forcing an arbitrary literal translation.`;
 
-  const LEGACY_V2_USER_PROMPT = `Translate to {{target_lang}} (matching the source style, register, and emotional intensity adaptively):
+  const DEFAULT_USER_PROMPT = `Translate to {{target_lang}} (matching the source style, register, and emotional intensity adaptively):
 
 [Global Context Anchor]
 Video Title: {{video_title}}
@@ -161,15 +170,6 @@ Video Description: {{video_desc}}
 {{context}}
 
 [Subtitles to Translate (JSON Array — Preserve Every id 1-to-1)]
-{{subtitles_json}}`;
-
-  const DEFAULT_SYSTEM_PROMPT = `Translate Bilibili subtitles into concise, natural {{target_lang}}. Match the tone and slang, follow the glossary, preserve names, code and placeholders, and fix only obvious ASR errors. Return one translation per id in order. Output JSON only: {"translations":[{"id":0,"text":"..."}]}`;
-
-  const DEFAULT_USER_PROMPT = `Title: {{video_title}}
-Glossary: {{glossary}}
-Context (reference only):
-{{context}}
-Subtitles:
 {{subtitles_json}}`;
 
   const DEFAULT_DANMAKU_STATIC_PRESETS = {
@@ -639,11 +639,11 @@ awsl|好可爱=Too cute, I died 😍
     ) {
       merged.danmakuStaticDictByLang[activeLang] = merged.danmakuStaticDictText;
     }
-    // Only replace exact stock templates. Keep custom prompts and saved batch settings.
-    if (merged.systemPrompt === LEGACY_V1_SYSTEM_PROMPT || merged.systemPrompt === LEGACY_V2_SYSTEM_PROMPT) {
+    // Only replace exact legacy stock templates. Keep custom prompts and saved batch settings.
+    if (merged.systemPrompt === LEGACY_V1_SYSTEM_PROMPT || merged.systemPrompt === LEGACY_SHORT_SYSTEM_PROMPT) {
       merged.systemPrompt = DEFAULT_SYSTEM_PROMPT;
     }
-    if (merged.userPrompt === LEGACY_V1_USER_PROMPT || merged.userPrompt === LEGACY_V2_USER_PROMPT) {
+    if (merged.userPrompt === LEGACY_V1_USER_PROMPT || merged.userPrompt === LEGACY_SHORT_USER_PROMPT) {
       merged.userPrompt = DEFAULT_USER_PROMPT;
     }
     if (merged.danmakuSystemPrompt === LEGACY_V1_DANMAKU_SYSTEM_PROMPT) {
@@ -680,9 +680,8 @@ awsl|好可爱=Too cute, I died 😍
         tCfg.model,
         settings.batchSize,
         settings.contextLines,
-        // Keep completed translations reusable when an untouched v2 prompt migrates.
-        settings.systemPrompt === DEFAULT_SYSTEM_PROMPT ? LEGACY_V2_SYSTEM_PROMPT : settings.systemPrompt,
-        settings.userPrompt === DEFAULT_USER_PROMPT ? LEGACY_V2_USER_PROMPT : settings.userPrompt,
+        settings.systemPrompt,
+        settings.userPrompt,
         activeGlossary
       ].join('::')
     );

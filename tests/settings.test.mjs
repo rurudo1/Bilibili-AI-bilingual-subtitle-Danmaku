@@ -8,7 +8,7 @@ import {
   DEFAULT_USER_PROMPT
 } from '../shared/config-esm.js';
 
-test('new profiles use short, aligned subtitle prompts and conservative prefetch', () => {
+test('new profiles keep full high-intensity subtitle prompts and conservative prefetch', () => {
   const settings = mergeSettings({});
   assert.equal(settings.batchSize, 60);
   assert.equal(settings.contextLines, 2);
@@ -19,22 +19,22 @@ test('new profiles use short, aligned subtitle prompts and conservative prefetch
   assert.equal(settings.allowAsrFallback, true);
   assert.equal(settings.asrUsdPerHour, '');
   assert.equal(settings.asrMonthlyMinutesLimit, 0);
-  assert.ok(settings.systemPrompt.length < 400);
   assert.match(settings.systemPrompt, /{{target_lang}}/);
+  assert.match(settings.systemPrompt, /Profanity & Swearing Fidelity/);
   assert.match(settings.systemPrompt, /"translations":\[{"id":0,"text":/);
   assert.equal(settings.userPrompt.split('{{subtitles_json}}').length, 2);
-  assert.ok(!settings.userPrompt.includes('{{video_desc}}'));
+  assert.ok(settings.userPrompt.includes('{{video_desc}}'));
 });
 
 test('stock prompt upgrades keep existing translation cache keys and user edits', () => {
   // Read the exact historical templates retained for migration without shipping a second copy.
   const source = readFileSync(new URL('../shared/config.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-  const templates = new Map([...source.matchAll(/const (LEGACY_V[12]_\w+_PROMPT) = `([^`]+)`;/g)]
+  const templates = new Map([...source.matchAll(/const (LEGACY_(?:V1|SHORT)_\w+_PROMPT) = `([^`]+)`;/g)]
     .map(([, name, value]) => [name, value]));
-  for (const [version, batchSize, expected] of [[1, 20, '10440e9a'], [2, 45, 'f01fd075']]) {
+  for (const [prefix, batchSize, expected] of [['V1', 20, '10440e9a'], ['SHORT', 45, 'f01fd075']]) {
     const stored = {
-      systemPrompt: templates.get(`LEGACY_V${version}_SYSTEM_PROMPT`),
-      userPrompt: templates.get(`LEGACY_V${version}_USER_PROMPT`),
+      systemPrompt: templates.get(`LEGACY_${prefix}_SYSTEM_PROMPT`),
+      userPrompt: templates.get(`LEGACY_${prefix}_USER_PROMPT`),
       batchSize, contextLines: 4, prefetchLeadSeconds: 50
     };
     const upgraded = mergeSettings(stored);
