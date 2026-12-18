@@ -254,8 +254,19 @@ function sleepWithSignal(ms, signal, stopSignal) {
 
 async function performChatRequest(cfg, body, usageKind, settings, signal) {
   const { messages } = body;
-  const timeoutMs = usageKind === 'danmaku' ? 45000 : 90000;
+  const timeoutMs = usageKind === 'danmaku' ? 90000 : 180000;
   const timed = createTimedSignal(signal, timeoutMs);
+  // Keep MV3 Service Worker alive during long relay waits (>30s silent TCP hold)
+  const keepAliveTimer =
+    typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getPlatformInfo === 'function'
+      ? setInterval(() => {
+          try {
+            chrome.runtime.getPlatformInfo(() => {});
+          } catch {
+            // Ignore
+          }
+        }, 20000)
+      : null;
   let res;
   let text;
   try {
@@ -275,6 +286,7 @@ async function performChatRequest(cfg, body, usageKind, settings, signal) {
     }
     throw err;
   } finally {
+    if (keepAliveTimer !== null) clearInterval(keepAliveTimer);
     timed.cleanup();
   }
   let json = null;

@@ -73,7 +73,7 @@ test('DM honors batch size and prefetch lead, including zero', async () => {
 
 test('switching off, hiding the tab or seeking stops subsequent DM batches', async () => {
   for (const mode of ['off', 'hidden', 'seek']) {
-    const {app, sizes} = setup({danmakuBatchSize: 10});
+    const {app, manager, cache, sizes} = setup({danmakuBatchSize: 10});
     app.intercept = () => {
       if (mode === 'off') app.settings.danmakuEnabled = false;
       if (mode === 'hidden') app.document.hidden = true;
@@ -81,6 +81,11 @@ test('switching off, hiding the tab or seeking stops subsequent DM batches', asy
     };
     await app.ensureDanmakuSliceReady(0);
     assert.deepEqual(sizes(), [10], mode);
+    if (mode === 'hidden') {
+      // Already-paid first batch is preserved & checkpointed so returning to the tab does not double-bill!
+      assert.equal(manager.getTranslation('测试弹幕0'), 'ok');
+      assert.equal(cache.size, 1);
+    }
   }
 });
 

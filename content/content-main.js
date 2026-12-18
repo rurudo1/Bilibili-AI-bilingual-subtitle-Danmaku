@@ -39,8 +39,12 @@
   let officialStatusWaiters = [];
   let playUrlWaiters = [];
 
+  function canAcceptSubtitleResult() {
+    return isEnabled && !extensionInvalidated && settings.displayMode !== 'hidden';
+  }
+
   function canScheduleSubtitles() {
-    return isEnabled && !extensionInvalidated && !document.hidden && settings.displayMode !== 'hidden';
+    return canAcceptSubtitleResult() && !document.hidden;
   }
 
   function stopSubtitleJobs() {
@@ -557,8 +561,13 @@
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      stopSubtitleJobs();
-      stopDanmakuJobs();
+      // Never abort already-paid in-flight requests when switching tabs: let them finish
+      // and save to IndexedDB cache, while blocking any NEW slices/batches while hidden.
+      if (highLikeRescueTimer) {
+        clearTimeout(highLikeRescueTimer);
+        highLikeRescueTimer = null;
+      }
+      pendingHighLikeRescue.clear();
     } else {
       if (canScheduleSubtitles()) scheduleForCurrentTime(false);
       if (settings.danmakuEnabled) scheduleDanmakuForCurrentTime();
@@ -1165,7 +1174,7 @@
     const myRunToken = ++sliceRunSeq;
     inFlightSlices.set(sliceIndex, myRunToken);
     if (isManual) manualInFlightSlices.add(sliceIndex);
-    const isStillOwner = () => canScheduleSubtitles() && mySession === sessionId && inFlightSlices.get(sliceIndex) === myRunToken;
+    const isStillOwner = () => canAcceptSubtitleResult() && mySession === sessionId && inFlightSlices.get(sliceIndex) === myRunToken;
 
     const slice = slices[sliceIndex];
     const sourceSig = getActiveSourceSignature();
@@ -1430,9 +1439,13 @@
     danmakuManager.inflightSlices.clear();
   }
 
-  function canRunDanmaku(generation) {
-    return generation === danmakuGeneration && settings.danmakuEnabled && !document.hidden &&
+  function canAcceptDanmakuResult(generation) {
+    return generation === danmakuGeneration && settings.danmakuEnabled &&
       !extensionInvalidated && Boolean(currentSnapshot?.cid);
+  }
+
+  function canRunDanmaku(generation) {
+    return canAcceptDanmakuResult(generation) && !document.hidden;
   }
 
   function shouldLoadDanmakuSlice(plan, index) {
@@ -1470,7 +1483,7 @@
           owner: currentSnapshot.owner || ''
         }
       }).then((resp) => {
-        if (canRunDanmaku(generation) && resp && resp.ok && resp.dict) {
+        if (canAcceptDanmakuResult(generation) && resp && resp.ok && resp.dict) {
           for (const [text, translated] of Object.entries(resp.dict)) {
             danmakuManager.setTranslation(text, translated);
           }
@@ -1486,7 +1499,7 @@
       shared.add(request);
     }
     const responses = await Promise.all(shared);
-    if (!canRunDanmaku(generation)) return { aborted: true };
+    if (!canAcceptDanmakuResult(generation)) return { aborted: true };
     for (const resp of responses) {
       if (!resp || !resp.ok || !resp.dict) return resp;
     }
@@ -1705,9 +1718,14 @@
       let okBatches = 0;
       let lastErrMsg = '';
       let wasAborted = false;
+      let pausedByHidden = false;
 
       for (let bIdx = 0; bIdx < batches.length; bIdx++) {
-        if (!canRunDanmaku(generation)) return;
+        if (!canRunDanmaku(generation)) {
+          if (!canAcceptDanmakuResult(generation)) return;
+          pausedByHidden = true;
+          break;
+        }
         if (!opts.force && !shouldLoadDanmakuSlice(targetSlices, sliceIndex)) {
           danmakuManager.sliceStates.set(sliceIndex, { status: 'idle' });
           renderDanmakuSlicesUi();
@@ -1729,7 +1747,7 @@
           : [];
 
         const resp = await requestDanmakuBatch(batch, sliceIndex, localSubCtx, generation);
-        if (!canRunDanmaku(generation)) return;
+        if (!canAcceptDanmakuResult(generation)) return;
         if (resp && resp.ok && resp.dict) {
           okBatches++;
           Object.assign(accumulatedDict, resp.dict);
@@ -1753,7 +1771,23 @@
         }
       }
 
-      if (!canRunDanmaku(generation)) return;
+      if (!canAcceptDanmakuResult(generation)) return;
+      if (pausedByHidden) {
+        if (okBatches > 0) {
+          danmakuManager.sliceStates.set(sliceIndex, {
+            status: 'partial',
+            batchProgress: `批 ${okBatches}/${batches.length}`,
+            itemCount: activeLlmItems.length,
+            translatedCount: Object.keys(accumulatedDict).length,
+            error: '标签页切至后台，已保存已翻进度，切回自动续翻',
+            model: tCfg.model
+          });
+        } else {
+          danmakuManager.sliceStates.set(sliceIndex, { status: 'idle' });
+        }
+        renderDanmakuSlicesUi();
+        return;
+      }
       if (wasAborted) {
         danmakuManager.sliceStates.set(sliceIndex, { status: 'idle' });
         renderDanmakuSlicesUi();
@@ -1848,7 +1882,7 @@
         recordSliceFailure(lastErrMsg || '弹幕翻译失败');
       }
     } catch (err) {
-      if (!canRunDanmaku(generation)) return;
+      if (!canAcceptDanmakuResult(generation)) return;
       const errMsg = (err && err.message) || String(err);
       recordSliceFailure(errMsg);
     } finally {
@@ -1891,7 +1925,7 @@
 
     try {
       const resp = await requestDanmakuBatch(batch, `highlike_${++highLikeRescueSeq}`, localSubCtx, generation);
-      if (!canRunDanmaku(generation)) return;
+      if (!canAcceptDanmakuResult(generation)) return;
       if (resp && resp.ok && resp.dict && Object.keys(resp.dict).length > 0) {
         danmakuManager.applyTranslations(resp.dict);
         refreshOverlayBilling();
@@ -1913,7 +1947,7 @@
         for (const sIdx of touchedSlices) {
           const dmKey = Cache.makeDanmakuKey(currentVideoKey, dmSig, sIdx);
           const prevCached = await Cache.getDanmakuSlice(dmKey);
-          if (!canRunDanmaku(generation)) return;
+          if (!canAcceptDanmakuResult(generation)) return;
           if (prevCached && prevCached.dict) {
             await Cache.putDanmakuSlice({
               key: dmKey,

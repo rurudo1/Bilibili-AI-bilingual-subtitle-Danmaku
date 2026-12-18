@@ -309,3 +309,36 @@ test('manual slice clicks can translate more than two slices in parallel and sur
     assert.equal(api.state(idx).status, 'ready');
   }
 });
+
+test('hiding a tab preserves already-paid in-flight slices and caches them without starting new ones', async()=>{
+  const db = new Map();
+  const {app,api,document,video,calls,idle}=setup({prefetchLeadSeconds:15}, db);
+  const gate = Promise.withResolvers();
+  let aborted = false;
+  app.onFetch = (index, signal) => {
+    if (index !== 0) return null;
+    signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+    return gate.promise.then(() => null);
+  };
+
+  await api.schedule();
+  await tick();
+  assert.equal(calls.length, 1);
+
+  // Switch away to another tab while slice 0 is already in flight
+  document.hidden = true;
+  document.visibilitychange();
+  // Attempting to schedule slice 1 while hidden must NOT launch new paid work
+  video.currentTime = 100;
+  await api.schedule();
+  assert.equal(calls.length, 1);
+  assert.equal(aborted, false);
+
+  // Already-paid slice 0 finishes while tab is hidden and saves cleanly into IndexedDB cache!
+  gate.resolve();
+  await idle();
+  assert.equal(aborted, false);
+  assert.equal(api.state(0).status, 'ready');
+  assert.equal(db.size, 1);
+  assert.equal(calls.length, 1);
+});
