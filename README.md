@@ -135,6 +135,6 @@ node --test tests/*.test.mjs
 
 ---
 
-## 开源协议
+## 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源，欢迎 Star、Issue 与 PR（尤其是贡献更多语种的 0-Token 热梗词库！）。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）发布，欢迎 Star、Issue 与 PR（尤其是贡献更多语种的 0-Token 热梗词库！）。
