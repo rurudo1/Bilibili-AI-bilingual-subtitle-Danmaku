@@ -8,8 +8,10 @@
     playInfoByCid: new Map(), // cid -> { json, bvid, aid, epId }
     playByEpisode: new Map(), // explicit ep_id -> { cid, aid, bvid }
     routePlayback: null, // fallback only for a request made on this exact route
-    viewMetaByBvid: new Map(), // bvid -> { bvid, aid, cid, pages, title, desc, owner, duration }
-    viewMetaByAid: new Map(), // aid -> { bvid, aid, cid, pages, title, desc, owner, duration }
+    viewMetaByBvid: new Map(), // bvid -> { bvid, aid, cid, pages, title, desc, owner, duration, tags }
+    viewMetaByAid: new Map(), // aid -> { bvid, aid, cid, pages, title, desc, owner, duration, tags }
+    tagsByBvid: new Map(), // bvid -> string[]
+    tagsByAid: new Map(), // aid -> string[]
     officialSubtitleByCid: new Map(), // cid -> { cid, aid, bvid, hasSubs, tracks }
     subtitleUrlOwnerCid: new Map(), // subtitle pathname -> first seen owner cid (prevents cross-cid reuse!)
     capturedSubtitleBodies: new Map(), // urlWithoutQuery -> body[]
@@ -219,6 +221,90 @@
       (!aid || Number(video.aid) === aid);
   }
 
+  function normalizeTagList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      const name = (
+        typeof item === 'string'
+          ? item
+          : item && typeof item === 'object'
+            ? item.tag_name || item.name || item.tagName || ''
+            : ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!name || name.length > 40) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(name);
+      if (out.length >= 20) break;
+    }
+    return out;
+  }
+
+  function rememberTags(bvid, aid, rawTags) {
+    const tags = normalizeTagList(rawTags);
+    if (!tags.length) return tags;
+    const bvKey = bvid ? String(bvid).toLowerCase() : '';
+    const aidNum = Number(aid) || 0;
+    if (bvKey) {
+      state.tagsByBvid.set(bvKey, tags);
+      const existing = state.viewMetaByBvid.get(bvKey);
+      if (existing) existing.tags = tags;
+    }
+    if (aidNum) {
+      state.tagsByAid.set(aidNum, tags);
+      const existing = state.viewMetaByAid.get(aidNum);
+      if (existing) existing.tags = tags;
+    }
+    return tags;
+  }
+
+  function lookupSavedTags(bvid, aid) {
+    const bvKey = bvid ? String(bvid).toLowerCase() : '';
+    const aidNum = Number(aid) || 0;
+    const found = (bvKey && state.tagsByBvid.get(bvKey)) || (aidNum && state.tagsByAid.get(aidNum));
+    return Array.isArray(found) ? found : [];
+  }
+
+  function extractDomTagsForTitle(expectedTitle) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return [];
+    try {
+      // Guard against SPA transition lag: only read DOM tags if the visible page title matches this video.
+      const titleEl =
+        typeof document.querySelector === 'function' &&
+        document.querySelector('h1.video-title, .video-info-title-inner h1, .video-title');
+      const domTitle = titleEl ? String(titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      const wantTitle = String(expectedTitle || '').replace(/\s+/g, ' ').trim();
+      if (
+        domTitle &&
+        wantTitle &&
+        domTitle !== wantTitle &&
+        !domTitle.includes(wantTitle) &&
+        !wantTitle.includes(domTitle)
+      ) {
+        return [];
+      }
+      const links = document.querySelectorAll(
+        '.video-tag-container .tag-panel .tag.not-btn-tag a.tag-link, .video-tag-container .tag-panel .tag.not-btn-tag .tag-link'
+      );
+      if (!links || !links.length) return [];
+      const raw = [];
+      for (const el of links) {
+        if (!el || (typeof el.closest === 'function' && el.closest('.show-more-btn'))) continue;
+        const txtNode = typeof el.querySelector === 'function' ? el.querySelector('.tag-txt') : null;
+        const text = String((txtNode ? txtNode.textContent : el.textContent) || '').trim();
+        if (text) raw.push(text);
+      }
+      return normalizeTagList(raw);
+    } catch {
+      return [];
+    }
+  }
+
   function resolveEpisode(route, init, routeKey, requestedCid) {
     // The series/episode identifier in the path is not a BV ID. During SPA
     // navigation the original epInfo and __playinfo__ can still be present.
@@ -305,6 +391,29 @@
       document.title.replace(/_哔哩哔哩_bilibili$/i, '').trim();
     const desc = video.desc || '';
 
+    let tags = [];
+    if (bangumi) {
+      const season = bangumi[1].toLowerCase() === 'ss' ? Number(bangumi[2]) : 0;
+      const activeSeasonId = Number(
+        init.epInfo?.season_id || init.epInfo?.seasonId || init.mediaInfo?.season_id || init.season_id
+      );
+      const sameSeason = !season || (activeSeasonId ? season === activeSeasonId : routeKey === initialRoute);
+      if (sameSeason && init.mediaInfo) {
+        const bgmRaw = [];
+        if (init.mediaInfo.title && init.mediaInfo.title !== title) bgmRaw.push(init.mediaInfo.title);
+        if (Array.isArray(init.mediaInfo.styles)) bgmRaw.push(...init.mediaInfo.styles);
+        tags = normalizeTagList(bgmRaw);
+      }
+    } else {
+      const videoTags = normalizeTagList(video.tags);
+      const savedTags = lookupSavedTags(bvid, aid);
+      const initTags = matchesInit ? normalizeTagList(init.tags) : [];
+      if (videoTags.length) tags = videoTags;
+      else if (savedTags.length) tags = savedTags;
+      else if (initTags.length) tags = initTags;
+      else tags = extractDomTagsForTitle(title);
+    }
+
     // Strictly verify cid + aid + bvid before attaching official subtitles (zero cross-video leak!)
     let hasOfficialSubtitles = null;
     let officialSubtitles = [];
@@ -328,6 +437,7 @@
       title,
       desc,
       owner,
+      tags,
       duration,
       audioStreams: media.audioStreams,
       durlFallback: media.durlFallback,
@@ -363,10 +473,30 @@
 
   function handleCapturedUrl(urlStr, json, routeAtRequest = getNormalizedRoute()) {
     if (!urlStr || !json) return;
-    if (urlStr.includes('/x/web-interface/wbi/view/detail') || urlStr.includes('/x/web-interface/view')) {
+    if (urlStr.includes('/x/web-interface/view/detail/tag') || urlStr.includes('/x/tag/archive/tags')) {
+      try {
+        if (Number(json.code) !== 0 || !Array.isArray(json.data)) return;
+        const parsedUrl = new URL(urlStr, window.location.origin);
+        const reqBvid = (parsedUrl.searchParams.get('bvid') || '').trim();
+        const reqAid = Number(parsedUrl.searchParams.get('aid')) || 0;
+        if (!reqBvid && !reqAid) return;
+        const tags = rememberTags(reqBvid, reqAid, json.data);
+        if (!tags.length) return;
+        const urlBvid = extractBvidFromUrl();
+        const urlAid = extractAidFromUrl();
+        if ((urlBvid || urlAid) && matchesVideo({ bvid: reqBvid, aid: reqAid }, urlBvid, urlAid)) {
+          postToContent('PLAYURL_UPDATED', collectSnapshot());
+        }
+      } catch {
+        // Ignore
+      }
+    } else if (urlStr.includes('/x/web-interface/wbi/view/detail') || urlStr.includes('/x/web-interface/view')) {
       try {
         const v = (json.data && (json.data.View || json.data)) || null;
         if (v && (v.bvid || v.aid)) {
+          const rawTags = (json.data && (json.data.Tags || json.data.tags)) || v.tags || null;
+          const capturedTags = rememberTags(v.bvid, v.aid, rawTags);
+          const preservedTags = capturedTags.length ? capturedTags : lookupSavedTags(v.bvid, v.aid);
           const metaObj = {
             bvid: v.bvid || '',
             aid: Number(v.aid) || 0,
@@ -375,6 +505,7 @@
             title: v.title || '',
             desc: v.desc || '',
             owner: (v.owner && v.owner.name) || '',
+            tags: preservedTags,
             duration: Number(v.duration) || 0
           };
           if (metaObj.bvid) state.viewMetaByBvid.set(String(metaObj.bvid).toLowerCase(), metaObj);
@@ -534,6 +665,7 @@
         urlStr &&
         (urlStr.includes('/x/web-interface/wbi/view/detail') ||
           urlStr.includes('/x/web-interface/view') ||
+          urlStr.includes('/x/tag/archive/tags') ||
           urlStr.includes('/player/wbi/playurl') ||
           urlStr.includes('/player/playurl') ||
           urlStr.includes('/pgc/player/web/v2/playurl') ||
@@ -581,6 +713,7 @@
       urlStr &&
       (urlStr.includes('/x/web-interface/wbi/view/detail') ||
         urlStr.includes('/x/web-interface/view') ||
+        urlStr.includes('/x/tag/archive/tags') ||
         urlStr.includes('/player/wbi/playurl') ||
         urlStr.includes('/player/playurl') ||
         urlStr.includes('/pgc/player/web/v2/playurl') ||
@@ -632,12 +765,17 @@
         snapshot: collectSnapshot()
       });
     } else if (event.data.type === 'REGISTER_VIEW_META' && event.data.meta && (event.data.meta.bvid || event.data.meta.aid)) {
-      if (event.data.meta.bvid) {
-        state.viewMetaByBvid.set(String(event.data.meta.bvid).toLowerCase(), event.data.meta);
+      const meta = Object.assign({}, event.data.meta);
+      const remembered = rememberTags(meta.bvid, meta.aid, meta.tags);
+      meta.tags = remembered.length ? remembered : lookupSavedTags(meta.bvid, meta.aid);
+      if (meta.bvid) {
+        state.viewMetaByBvid.set(String(meta.bvid).toLowerCase(), meta);
       }
-      if (event.data.meta.aid) {
-        state.viewMetaByAid.set(Number(event.data.meta.aid), event.data.meta);
+      if (meta.aid) {
+        state.viewMetaByAid.set(Number(meta.aid), meta);
       }
+    } else if (event.data.type === 'REGISTER_VIDEO_TAGS' && (event.data.bvid || event.data.aid)) {
+      rememberTags(event.data.bvid, event.data.aid, event.data.tags);
     } else if (event.data.type === 'REQUEST_DANMAKU_SEG') {
       const key = `${event.data.cid}:${event.data.segmentIndex}`;
       const chunkMap = state.danmakuSegs.get(key);

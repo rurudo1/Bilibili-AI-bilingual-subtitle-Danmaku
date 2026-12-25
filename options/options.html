@@ -29,6 +29,11 @@
 
       <div class="sidebar-footer">
         <button id="btnSaveAll" class="save-btn">保存全部设置</button>
+        <div class="backup-btn-row">
+          <button type="button" id="btnExportBackup" class="mini-btn" title="导出术语表、弹幕热梗词典、自定义 Prompt 与偏好设置（不含 API Key）">📦 备份规则</button>
+          <button type="button" id="btnImportBackup" class="mini-btn" title="从 JSON 备份恢复规则，不会覆盖当前 API Key">📥 恢复备份</button>
+          <input type="file" id="backupFileInput" accept=".json,application/json" class="hidden" />
+        </div>
         <div id="saveToast" class="toast"></div>
       </div>
     </aside>
@@ -239,6 +244,7 @@
             <code class="var-chip">{{target_lang}}</code>
             <code class="var-chip">{{source_lang}}</code>
             <code class="var-chip">{{video_title}}</code>
+            <code class="var-chip">{{video_tags}}</code>
             <code class="var-chip">{{video_desc}}</code>
             <code class="var-chip">{{glossary}}</code>
             <code class="var-chip">{{context}}</code>
@@ -389,6 +395,7 @@
             可用占位符：
             <code class="var-chip">{{target_lang}}</code>
             <code class="var-chip">{{video_title}}</code>
+            <code class="var-chip">{{video_tags}}</code>
             <code class="var-chip">{{glossary}}</code>
             <code class="var-chip">{{subtitle_context}}</code>
             <code class="var-chip">{{danmaku_json}}</code>
@@ -409,7 +416,7 @@
       <!-- TAB 3: Glossary -->
       <section class="tab-panel" id="tab-glossary">
         <h2>指定词翻译结果（术语表 / Glossary）</h2>
-        <p class="desc">强制指定专有名词、人名、游戏黑话、B 站热梗的固定译法。可选填「适用范围关键词」，仅在视频标题或 UP 主名命中该词时生效（留空则全局生效）。</p>
+        <p class="desc">强制指定专有名词、人名、游戏黑话、B 站热梗的固定译法。可选填「适用范围关键词」，仅在视频标题、标签（Tag）、简介或 UP 主名命中该词时生效（留空则全局生效）。</p>
 
         <div class="card">
           <div class="glossary-add-row">

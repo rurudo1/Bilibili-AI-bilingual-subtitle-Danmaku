@@ -89,3 +89,79 @@ test('late part response and unrelated previews cannot select a new route’s CI
   await app.capture('/x/player/playurl?bvid=BV123&cid=456', audio('current'));
   assert.equal(app.snapshot().cid, 456);
 });
+
+test('video tags are extracted from initial state, detail/tag APIs, and guarded DOM without cross-video leaks', async () => {
+  const initial = {
+    videoData: { aid: 101, bvid: 'BV1AAA', cid: 111, title: '最会打的一集' },
+    tags: [{ tag_name: '游戏实况' }, { tag_name: '双人联机版鸭科夫' }, { tag_name: '游戏实况' }]
+  };
+  const app = bridge('/video/BV1AAA', initial);
+  assert.deepEqual(Array.from(app.snapshot().tags), ['游戏实况', '双人联机版鸭科夫']);
+
+  // SPA navigate to a new video: never inherit previous video's tags!
+  app.navigate('/video/BV1BBB');
+  assert.deepEqual(Array.from(app.snapshot().tags), []);
+
+  // Capture /view/detail with Tags
+  await app.capture('/x/web-interface/wbi/view/detail?bvid=BV1BBB', {
+    code: 0,
+    data: {
+      View: { aid: 202, bvid: 'BV1BBB', cid: 222, title: '斯内普第一课' },
+      Tags: [{ tag_name: '哈利·波特' }, { tag_name: '鬼畜' }]
+    }
+  });
+  assert.deepEqual(Array.from(app.snapshot().tags), ['哈利·波特', '鬼畜']);
+
+  // A subsequent /view response without Tags must NOT wipe already-captured tags
+  await app.capture('/x/web-interface/view?bvid=BV1BBB', {
+    code: 0,
+    data: { aid: 202, bvid: 'BV1BBB', cid: 222, title: '斯内普第一课' }
+  });
+  assert.deepEqual(Array.from(app.snapshot().tags), ['哈利·波特', '鬼畜']);
+
+  // Separate /view/detail/tag capture updates a third video without touching BV1BBB
+  app.navigate('/video/BV1CCC');
+  await app.capture('/x/web-interface/view?bvid=BV1CCC', {
+    code: 0,
+    data: { aid: 303, bvid: 'BV1CCC', cid: 333, title: '野兽托邦实战' }
+  });
+  assert.deepEqual(Array.from(app.snapshot().tags), []);
+  await app.capture('/x/web-interface/view/detail/tag?bvid=BV1CCC', {
+    code: 0,
+    data: [{ tag_name: '枪战版鹅鸭杀' }, { tag_name: '野兽托邦' }]
+  });
+  assert.deepEqual(Array.from(app.snapshot().tags), ['枪战版鹅鸭杀', '野兽托邦']);
+
+  // Bangumi extracts mediaInfo title + styles only for matching season
+  const bgm = bridge('/bangumi/play/ep543', {
+    epInfo: { ep_id: 543, season_id: 10, cid: 123, share_copy: '第1话' },
+    mediaInfo: { season_id: 10, title: '孤独摇滚！', styles: ['音乐', '日常'] }
+  });
+  assert.deepEqual(Array.from(bgm.snapshot().tags), ['孤独摇滚！', '音乐', '日常']);
+  bgm.navigate('/bangumi/play/ss11');
+  assert.deepEqual(Array.from(bgm.snapshot().tags), []);
+
+  // DOM fallback reads video tags only when the rendered page title matches the current video
+  const domCtx = vm.createContext({
+    URL, URLSearchParams, XMLHttpRequest: class {},
+    location: new URL('/video/BV1DOM', 'https://www.bilibili.com'),
+    document: {
+      title: '逃离塔科夫新手教学_哔哩哔哩_bilibili',
+      querySelector: () => ({ textContent: '逃离塔科夫新手教学' }),
+      querySelectorAll: () => [{ textContent: '逃离塔科夫' }, { textContent: 'FPS' }]
+    },
+    history: { pushState() {}, replaceState() {} },
+    __INITIAL_STATE__: { videoData: { aid: 404, bvid: 'BV1DOM', cid: 444, title: '逃离塔科夫新手教学' } },
+    addEventListener(name, cb) { domCtx[name] = cb; },
+    postMessage(msg) { domCtx.last = msg; },
+    async fetch() { return { ok: false }; }
+  });
+  domCtx.window = domCtx;
+  vm.runInContext(source, domCtx);
+  vm.runInContext("message({source:window, data:{source:'biliqwen-content',type:'REQUEST_PAGE_INFO'}})", domCtx);
+  assert.deepEqual(Array.from(domCtx.last.payload.snapshot.tags), ['逃离塔科夫', 'FPS']);
+  // Mismatched visible title (e.g. stale DOM mid-SPA-transition) must return []
+  domCtx.document.querySelector = () => ({ textContent: '完全无关的旧视频标题' });
+  vm.runInContext("message({source:window, data:{source:'biliqwen-content',type:'REQUEST_PAGE_INFO'}})", domCtx);
+  assert.deepEqual(Array.from(domCtx.last.payload.snapshot.tags), []);
+});

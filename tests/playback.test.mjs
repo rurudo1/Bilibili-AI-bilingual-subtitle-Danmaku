@@ -28,7 +28,7 @@ await import('../background/service-worker.js');
 
 function setup(patch = {}, db = new Map()) {
   const video = {currentTime: 0, paused: false, duration: 3600};
-  const calls = [], log = [], errors = [];
+  const calls = [], rawMessages = [], log = [], errors = [];
   const document = {hidden:false, querySelector:()=>null, addEventListener(name, cb) {this[name] = cb}};
   const settings = mergeSettings({dashscopeApiKey:'offline', translateReuseDashscopeKey:false, translateApiKey:'offline', translateBaseUrl:'https://offline.invalid', ...patch});
   store = {biliqwen_settings: settings};
@@ -64,6 +64,7 @@ function setup(patch = {}, db = new Map()) {
     danmakuManager.mount=()=>{};
     window.api={
       merged:()=>mergedCues, pick:pickBestOfficialTrack,
+      setSnapshotTags: tags => { currentSnapshot.tags = tags; },
       useAsr() {
         activeOfficialTrack=null; officialSourceCues=null;
         slicer={extractSliceWavBase64:async()=>({isSilent:false})};
@@ -86,6 +87,7 @@ function setup(patch = {}, db = new Map()) {
     const rows = JSON.parse(messages[1].content.split('\n').at(-1));
     const index = calls.length;
     calls.push(rows);
+    rawMessages.push(messages);
     const custom = await app.onFetch?.(index,opt.signal);
     return custom || Response.json({choices:[{message:{content:JSON.stringify({
       translations:rows.map(({id,text})=>({id,text:'译文'+text}))
@@ -99,7 +101,7 @@ function setup(patch = {}, db = new Map()) {
     const next = store.biliqwen_settings = {...store.biliqwen_settings,...patch};
     app.change({biliqwen_settings:{newValue:next}},'local');
   }
-  return {app,api:app.api,video,document,calls,log,errors,change,idle};
+  return {app,api:app.api,video,document,calls,rawMessages,log,errors,change,idle};
 }
 
 test('one hour of official captions uses 25 requests and replay uses none', async () => {
@@ -341,4 +343,13 @@ test('hiding a tab preserves already-paid in-flight slices and caches them witho
   assert.equal(api.state(0).status, 'ready');
   assert.equal(db.size, 1);
   assert.equal(calls.length, 1);
+});
+
+test('snapshot video tags flow end-to-end into subtitle translation prompts', async () => {
+  const { api, rawMessages } = setup({ prefetchLeadSeconds: 0 });
+  api.setSnapshotTags(['游戏实况', '双人联机版鸭科夫', '野兽托邦']);
+  await api.slice(0);
+  assert.equal(rawMessages.length, 1);
+  assert.match(rawMessages[0][0].content, /Video Tags \(游戏实况, 双人联机版鸭科夫, 野兽托邦\)/);
+  assert.match(rawMessages[0][1].content, /Video Tags: 游戏实况, 双人联机版鸭科夫, 野兽托邦/);
 });

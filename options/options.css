@@ -112,6 +112,18 @@ body {
   filter: brightness(1.08);
 }
 
+.backup-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.backup-btn-row .mini-btn {
+  padding: 7px 6px;
+  text-align: center;
+}
+
 .toast {
   margin-top: 8px;
   min-height: 18px;

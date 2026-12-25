@@ -178,6 +178,40 @@
   let videoEl = null;
   let lastTickMs = 0;
   let autoStartAttemptedForVideo = '';
+  let tagsFetchedForVideo = '';
+
+  function normalizeTagNames(rawTags) {
+    if (!Array.isArray(rawTags)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawTags) {
+      const name = (
+        typeof item === 'string'
+          ? item
+          : item && typeof item === 'object'
+            ? item.tag_name || item.name || item.tagName || ''
+            : ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!name || name.length > 40) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(name);
+      if (out.length >= 20) break;
+    }
+    return out;
+  }
+
+  function buildVideoMeta(snap) {
+    return {
+      title: (snap && snap.title) || '',
+      desc: (snap && snap.desc) || '',
+      owner: (snap && snap.owner) || '',
+      tags: normalizeTagNames(snap && snap.tags)
+    };
+  }
 
   let pendingPageReqId = 0;
   const pageReqResolvers = new Map();
@@ -948,6 +982,7 @@
           ? currentSnapshot.officialSubtitles
           : [];
       const prevHasOfficial = currentSnapshot ? currentSnapshot.hasOfficialSubtitles : null;
+      const prevTags = normalizeTagNames(currentSnapshot && currentSnapshot.tags);
 
       const snap = (await requestPageInfo()) || currentSnapshot;
       if (stale()) return false;
@@ -956,7 +991,7 @@
         return false;
       }
       if (snap?.cid) {
-        // Never lose previously captured official subtitle tracks ONLY when it is the exact same cid
+        // Never lose previously captured official subtitle tracks or tags ONLY when it is the exact same cid
         const sameCid = prevCid > 0 && Number(snap.cid) === prevCid;
         if (sameCid && (!snap.officialSubtitles || snap.officialSubtitles.length === 0) && prevOfficialSubs.length > 0) {
           snap.officialSubtitles = prevOfficialSubs;
@@ -964,7 +999,18 @@
         } else if (sameCid && snap.hasOfficialSubtitles === null && prevHasOfficial !== null) {
           snap.hasOfficialSubtitles = prevHasOfficial;
         }
+        const snapTags = normalizeTagNames(snap.tags);
+        snap.tags = snapTags.length ? snapTags : sameCid ? prevTags : [];
         currentSnapshot = snap;
+      }
+
+      if (
+        currentSnapshot &&
+        (!Array.isArray(currentSnapshot.tags) || currentSnapshot.tags.length === 0) &&
+        (currentSnapshot.bvid || currentSnapshot.aid)
+      ) {
+        await ensureVideoTagsLoaded(currentSnapshot);
+        if (stale()) return false;
       }
 
       const fallbackDur =
@@ -1335,11 +1381,7 @@
         sliceIndex,
         cues: rawCues,
         initialContext,
-        videoMeta: {
-          title: currentSnapshot.title || '',
-          desc: currentSnapshot.desc || '',
-          owner: currentSnapshot.owner || ''
-        }
+        videoMeta: buildVideoMeta(currentSnapshot)
       });
 
       if (!isStillOwner()) return;
@@ -1480,7 +1522,8 @@
         videoMeta: {
           title: currentSnapshot.title || '',
           desc: currentSnapshot.desc || '',
-          owner: currentSnapshot.owner || ''
+          owner: currentSnapshot.owner || '',
+          tags: Array.isArray(currentSnapshot.tags) ? currentSnapshot.tags : []
         }
       }).then((resp) => {
         if (canAcceptDanmakuResult(generation) && resp && resp.ok && resp.dict) {
@@ -1622,7 +1665,8 @@
         {
           title: currentSnapshot.title || '',
           desc: currentSnapshot.desc || '',
-          owner: currentSnapshot.owner || ''
+          owner: currentSnapshot.owner || '',
+          tags: Array.isArray(currentSnapshot.tags) ? currentSnapshot.tags : []
         }
       );
 
@@ -2202,6 +2246,7 @@
     seekTimer = null;
     resetDanmakuJobs();
     currentVideoKey = newVideoKey;
+    tagsFetchedForVideo = '';
     slicer = null;
     activeOfficialTrack = null;
     officialSourceCues = null;
@@ -2236,6 +2281,51 @@
     }
   }
 
+  async function ensureVideoTagsLoaded(snap, timeoutMs = 900) {
+    if (!snap || (!snap.bvid && !snap.aid)) return [];
+    const existing = normalizeTagNames(snap.tags);
+    if (existing.length) {
+      snap.tags = existing;
+      return existing;
+    }
+    const fetchKey = `${String(snap.bvid || '').toLowerCase()}:${Number(snap.aid) || 0}`;
+    if (tagsFetchedForVideo === fetchKey) return [];
+    tagsFetchedForVideo = fetchKey;
+
+    let query = '';
+    if (snap.bvid && /^BV[a-zA-Z0-9]+$/i.test(snap.bvid)) {
+      query = `bvid=${encodeURIComponent(snap.bvid)}`;
+    } else if (snap.aid && Number(snap.aid) > 0) {
+      query = `aid=${encodeURIComponent(String(Number(snap.aid)))}`;
+    } else {
+      return [];
+    }
+
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const r = await fetch(`https://api.bilibili.com/x/web-interface/view/detail/tag?${query}`, {
+        credentials: 'include',
+        ...(ctrl ? { signal: ctrl.signal } : {})
+      });
+      if (!r.ok) return [];
+      const j = await r.json();
+      const tags = Number(j?.code) === 0 ? normalizeTagNames(j.data) : [];
+      if (tags.length && currentSnapshot && Number(currentSnapshot.cid) === Number(snap.cid)) {
+        currentSnapshot.tags = tags;
+        window.postMessage(
+          { source: 'biliqwen-content', type: 'REGISTER_VIDEO_TAGS', bvid: snap.bvid || '', aid: snap.aid || 0, tags },
+          '*'
+        );
+      }
+      return tags;
+    } catch {
+      return [];
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   async function fetchAuthoritativeViewMeta(bvid, aid) {
     let query = '';
     if (bvid && /^BV[a-zA-Z0-9]+$/i.test(bvid)) {
@@ -2246,13 +2336,32 @@
       return null;
     }
     try {
-      const r = await fetch(`https://api.bilibili.com/x/web-interface/view?${query}`, {
-        credentials: 'include'
-      });
-      if (!r.ok) return null;
-      const j = await r.json();
-      const d = j && j.data;
-      if (!d || !d.cid) return null;
+      let d = null;
+      let rawTags = null;
+      // Prefer /view/detail so we get authoritative View + Tags in a single request.
+      try {
+        const rd = await fetch(`https://api.bilibili.com/x/web-interface/view/detail?${query}`, {
+          credentials: 'include'
+        });
+        if (rd.ok) {
+          const jd = await rd.json();
+          if (jd && jd.data && jd.data.View && jd.data.View.cid) {
+            d = jd.data.View;
+            rawTags = jd.data.Tags || jd.data.tags || null;
+          }
+        }
+      } catch {
+        // Fallback to /view below
+      }
+      if (!d) {
+        const r = await fetch(`https://api.bilibili.com/x/web-interface/view?${query}`, {
+          credentials: 'include'
+        });
+        if (!r.ok) return null;
+        const j = await r.json();
+        d = j && j.data;
+        if (!d || !d.cid) return null;
+      }
       const meta = {
         bvid: d.bvid || bvid || '',
         aid: Number(d.aid) || Number(aid) || 0,
@@ -2261,6 +2370,7 @@
         title: d.title || '',
         desc: d.desc || '',
         owner: (d.owner && d.owner.name) || '',
+        tags: normalizeTagNames(rawTags),
         duration: Number(d.duration) || 0
       };
       window.postMessage({ source: 'biliqwen-content', type: 'REGISTER_VIEW_META', meta }, '*');
@@ -2343,7 +2453,7 @@
     const videoChanged = Boolean(currentVideoKey && newVideoKey !== currentVideoKey);
     const sameCid = Boolean(currentSnapshot && currentSnapshot.cid && Number(currentSnapshot.cid) === Number(snap.cid));
 
-    // Preserve already-captured official subtitles ONLY when it is the exact same cid AND bvid
+    // Preserve already-captured official subtitles and tags ONLY when it is the exact same cid AND bvid
     if (
       sameCid &&
       (!snap.officialSubtitles || !snap.officialSubtitles.length) &&
@@ -2353,6 +2463,9 @@
       snap.officialSubtitles = currentSnapshot.officialSubtitles;
       snap.hasOfficialSubtitles = currentSnapshot.hasOfficialSubtitles;
     }
+    const incomingTags = normalizeTagNames(snap.tags);
+    const prevTags = sameCid ? normalizeTagNames(currentSnapshot && currentSnapshot.tags) : [];
+    snap.tags = incomingTags.length ? incomingTags : prevTags;
 
     currentSnapshot = snap;
     refreshOfficialBanner();

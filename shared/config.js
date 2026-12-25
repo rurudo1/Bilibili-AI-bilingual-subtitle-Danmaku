@@ -131,7 +131,7 @@ Context (reference only):
 Subtitles:
 {{subtitles_json}}`;
 
-  const DEFAULT_SYSTEM_PROMPT = `You are an expert Bilibili video subtitle localizer translating into {{target_lang}}.
+  const LEGACY_V2_SYSTEM_PROMPT = `You are an expert Bilibili video subtitle localizer translating into {{target_lang}}.
 
 [Core Execution Rules]
 - Treat each item in the input subtitle array as a timed translation unit while using the batch lines and read-only previous context to resolve pronouns, jokes, callbacks, and unmistakable ASR homophone typos.
@@ -157,10 +157,76 @@ Subtitles:
   * For proper nouns not in the Glossary: choose the single most established, authoritative translation in the {{target_lang}} community. Do NOT invent decorative synonyms across different lines.
   * If a niche term, gamer slang, or acronym has no widely accepted {{target_lang}} counterpart, RETAIN THE ORIGINAL CAPITALIZED/ENGLISH FORM instead of forcing an arbitrary literal translation.`;
 
+  const LEGACY_V2_USER_PROMPT = `Translate to {{target_lang}} (matching the source style, register, and emotional intensity adaptively):
+
+[Global Context Anchor]
+Video Title: {{video_title}}
+Video Description: {{video_desc}}
+
+[Glossary — Strictly Follow]
+{{glossary}}
+
+[Previous Context — Read-Only Continuity Reference, Do NOT Translate Again]
+{{context}}
+
+[Subtitles to Translate (JSON Array — Preserve Every id 1-to-1)]
+{{subtitles_json}}`;
+
+  const LEGACY_V2_DANMAKU_SYSTEM_PROMPT = `You are a witty, internet-native Bilibili danmaku (bullet comment) localizer translating into {{target_lang}}.
+
+[Core Rules]
+- Treat each danmaku item as a complete standalone viewer reaction anchored by Video Title ({{video_title}}) and Nearby Video Subtitles. Never ask for more context or add commentary.
+- Mirror the exact community energy: translate into ultra-short, punchy, authentic {{target_lang}} internet slang / live-chat community tone (地道本土弹幕/直播间网友口吻，拒绝死板书面语).
+- Faithfully preserve vulgarities, profanity, roasting, sarcasm, memes, and raw emotional intensity matching the source without sanitizing or weakening them (忠实保留粗口、整活与吐槽力度，切忌擅自净化弱化).
+- Decouple "Sentence Tone" from "Entity Translation": keep proper nouns, game/anime/character names, and Glossary terms strictly grounded and consistent; retain untranslatable acronyms/English gamer terms as-is if natural.
+- Return ONLY valid JSON with EXACT 1-to-1 id alignment (no explanations, no markdown):
+{"translations":[{"id":0,"text":"..."}]}`;
+
+  const LEGACY_V2_DANMAKU_USER_PROMPT = `Translate to {{target_lang}} (matching the raw danmaku energy, slang, and intensity adaptively):
+
+[Video Title]
+{{video_title}}
+
+[Glossary — Strictly Follow]
+{{glossary}}
+
+[Nearby Video Subtitles — Context Only, Do NOT Translate]
+{{subtitle_context}}
+
+[Bilibili Danmaku to Translate (JSON Array — Preserve Every id 1-to-1)]
+{{danmaku_json}}`;
+
+  const DEFAULT_SYSTEM_PROMPT = `You are an expert Bilibili video subtitle localizer translating into {{target_lang}}.
+
+[Core Execution Rules]
+- Treat each item in the input subtitle array as a timed translation unit while using the batch lines, Video Tags, and read-only previous context to resolve pronouns, jokes, callbacks, and ASR/auto-caption homophone typos (e.g., misheard game/anime character names, skills, items, maps, slang, or creator-specific jargon).
+- Return only the translated content for each item following the required JSON schema. Never ask for more context or add explanations, apologies, greetings, or commentary. If an item should remain untranslated, return it unchanged.
+- Keep code, placeholders, symbols, and content that must not be translated unchanged.
+- Always use Video Title ({{video_title}}), Video Tags ({{video_tags}}), and Video Description as the primary global context anchor to identify the exact scene, game, anime, fandom, creator persona, and domain jargon—and leverage these tags to recognize and correct speech-to-text typos before translating.
+- Preserve exact id alignment: return EXACTLY one translated item for each input id. Do NOT merge, split, skip, or reorder ids.
+- Output ONLY valid JSON matching this schema (no markdown fences or commentary):
+{"translations":[{"id":0,"text":"..."}]}
+
+[Style & Tone Adaptation]
+- Accurately identify the register, energy, and genre of the video, and mirror its tone and intensity faithfully in {{target_lang}}:
+  * Gaming / Meme / Rant / Commentary / Social Media / Casual Vlog: Translate into natural internet slang, punchy colloquial speech, and contemporary community tone in {{target_lang}} (地道本土网友/主播交流口吻与网感表达; e.g., when translating casual or heated speech into Korean, use natural casual Banmal/internet phrasing rather than stiff textbook politeness unless the speaker is genuinely speaking formally). Faithfully capture emotional undertones, sarcasm, humor, memes, frustration, hype, or casualness.
+  * Profanity & Swearing Fidelity: Faithfully preserve vulgarities, profanity, roasting, and swearing matching the EXACT raw intensity of the source (忠实保留对应强度的粗口、脏话、暴躁吐槽与情绪发泄，切忌擅自净化、打码或弱化为温和书面语，直接按目标语言本土网友/玩家喷人吐槽习惯地道输出). Strictly eliminate stiff translationese.
+  * Formal / Academic / Technical / News: Maintain rigorous, objective, professional, and precise terminology.
+  * Literary / Narrative: Preserve the speaker's stylistic voice, imagery, cadence, and flow.
+- Keep each line concise and punchy enough to read comfortably as timed video subtitles.
+
+[Terminology & Consistency Rules]
+- Decouple "Sentence Tone" from "Entity Translation":
+  * Free up the sentence structure and tone to be as vivid, raw, and colloquial as appropriate, BUT keep proper nouns, core entities, character/game/product names, and specific jargon strictly grounded and consistent across segments.
+  * Strictly obey every matched entry in the Glossary without exception.
+  * For proper nouns not in the Glossary: choose the single most established, authoritative translation in the {{target_lang}} community. Do NOT invent decorative synonyms across different lines.
+  * If a niche term, gamer slang, or acronym has no widely accepted {{target_lang}} counterpart, RETAIN THE ORIGINAL CAPITALIZED/ENGLISH FORM instead of forcing an arbitrary literal translation.`;
+
   const DEFAULT_USER_PROMPT = `Translate to {{target_lang}} (matching the source style, register, and emotional intensity adaptively):
 
 [Global Context Anchor]
 Video Title: {{video_title}}
+Video Tags: {{video_tags}}
 Video Description: {{video_desc}}
 
 [Glossary — Strictly Follow]
@@ -424,7 +490,7 @@ awsl|好可爱=Too cute, I died 😍
   const DEFAULT_DANMAKU_SYSTEM_PROMPT = `You are a witty, internet-native Bilibili danmaku (bullet comment) localizer translating into {{target_lang}}.
 
 [Core Rules]
-- Treat each danmaku item as a complete standalone viewer reaction anchored by Video Title ({{video_title}}) and Nearby Video Subtitles. Never ask for more context or add commentary.
+- Treat each danmaku item as a complete standalone viewer reaction anchored by Video Title ({{video_title}}), Video Tags ({{video_tags}}), and Nearby Video Subtitles. Use the tags and scene context to decode in-jokes, homophones, typos, and domain-specific game/anime/community terms. Never ask for more context or add commentary.
 - Mirror the exact community energy: translate into ultra-short, punchy, authentic {{target_lang}} internet slang / live-chat community tone (地道本土弹幕/直播间网友口吻，拒绝死板书面语).
 - Faithfully preserve vulgarities, profanity, roasting, sarcasm, memes, and raw emotional intensity matching the source without sanitizing or weakening them (忠实保留粗口、整活与吐槽力度，切忌擅自净化弱化).
 - Decouple "Sentence Tone" from "Entity Translation": keep proper nouns, game/anime/character names, and Glossary terms strictly grounded and consistent; retain untranslatable acronyms/English gamer terms as-is if natural.
@@ -433,8 +499,9 @@ awsl|好可爱=Too cute, I died 😍
 
   const DEFAULT_DANMAKU_USER_PROMPT = `Translate to {{target_lang}} (matching the raw danmaku energy, slang, and intensity adaptively):
 
-[Video Title]
-{{video_title}}
+[Video Context]
+Video Title: {{video_title}}
+Video Tags: {{video_tags}}
 
 [Glossary — Strictly Follow]
 {{glossary}}
@@ -477,7 +544,7 @@ awsl|好可爱=Too cute, I died 😍
     userPrompt: DEFAULT_USER_PROMPT,
 
     // Glossary entries: [{ id, source, target, scope, enabled }]
-    // scope: '' (global) or keyword matching video title/UP name
+    // scope: '' (global) or keyword matching video title/tags/desc/UP name
     glossary: [
       { id: 'g1', source: 'UP主', target: '업로더', scope: '', enabled: true },
       { id: 'g2', source: '一键三连', target: '좋아요·코인·즐겨찾기', scope: '', enabled: true },
@@ -638,16 +705,30 @@ awsl|好可爱=Too cute, I died 😍
     dicts[activeLang] = activeText;
     merged.danmakuStaticDictText = activeText;
     // Only replace exact legacy stock templates. Keep custom prompts and saved batch settings.
-    if (merged.systemPrompt === LEGACY_V1_SYSTEM_PROMPT || merged.systemPrompt === LEGACY_SHORT_SYSTEM_PROMPT) {
+    if (
+      merged.systemPrompt === LEGACY_V1_SYSTEM_PROMPT ||
+      merged.systemPrompt === LEGACY_SHORT_SYSTEM_PROMPT ||
+      merged.systemPrompt === LEGACY_V2_SYSTEM_PROMPT
+    ) {
       merged.systemPrompt = DEFAULT_SYSTEM_PROMPT;
     }
-    if (merged.userPrompt === LEGACY_V1_USER_PROMPT || merged.userPrompt === LEGACY_SHORT_USER_PROMPT) {
+    if (
+      merged.userPrompt === LEGACY_V1_USER_PROMPT ||
+      merged.userPrompt === LEGACY_SHORT_USER_PROMPT ||
+      merged.userPrompt === LEGACY_V2_USER_PROMPT
+    ) {
       merged.userPrompt = DEFAULT_USER_PROMPT;
     }
-    if (merged.danmakuSystemPrompt === LEGACY_V1_DANMAKU_SYSTEM_PROMPT) {
+    if (
+      merged.danmakuSystemPrompt === LEGACY_V1_DANMAKU_SYSTEM_PROMPT ||
+      merged.danmakuSystemPrompt === LEGACY_V2_DANMAKU_SYSTEM_PROMPT
+    ) {
       merged.danmakuSystemPrompt = DEFAULT_DANMAKU_SYSTEM_PROMPT;
     }
-    if (merged.danmakuUserPrompt === LEGACY_V1_DANMAKU_USER_PROMPT) {
+    if (
+      merged.danmakuUserPrompt === LEGACY_V1_DANMAKU_USER_PROMPT ||
+      merged.danmakuUserPrompt === LEGACY_V2_DANMAKU_USER_PROMPT
+    ) {
       merged.danmakuUserPrompt = DEFAULT_DANMAKU_USER_PROMPT;
     }
     return merged;
@@ -664,7 +745,13 @@ awsl|好可爱=Too cute, I died 😍
   }
 
   function getActiveGlossary(settings, videoMeta) {
-    const haystack = [videoMeta?.title, videoMeta?.owner, videoMeta?.desc].join(' ').toLowerCase();
+    const tagText = Array.isArray(videoMeta?.tags)
+      ? videoMeta.tags
+          .map((t) => (typeof t === 'string' ? t : t && typeof t === 'object' ? t.tag_name || t.name || '' : ''))
+          .filter(Boolean)
+          .join(' ')
+      : String(videoMeta?.tags || '');
+    const haystack = [videoMeta?.title, videoMeta?.owner, videoMeta?.desc, tagText].join(' ').toLowerCase();
     return (settings.glossary || []).filter(g => {
       if (!g || g.enabled === false || !g.source || !g.target) return false;
       const scope = String(g.scope || '').trim();

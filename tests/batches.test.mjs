@@ -281,3 +281,28 @@ test('a structured incompatible-option response is cached for just that model', 
   await run(1, { translateReasoningEffort: 'low', translateModel: 'qwen-plus' });
   assert.equal(requests[3].body.reasoning_effort, 'low');
 });
+
+test('default subtitle and danmaku prompts inject video tags into system and user messages', async () => {
+  const stockSettings = mergeSettings({ dashscopeApiKey: 'unused', batchSize: 10, translateConcurrency: 1 });
+  const videoMeta = {
+    title: '最会打的一集',
+    desc: '双人联机实战',
+    tags: ['游戏实况', '双人联机版鸭科夫', '野兽托邦']
+  };
+  await translateSliceCues({ cues: cues(1), settings: stockSettings, videoMeta });
+  await translateDanmakuSlice({
+    items: [{ text: '这把稳了', time: 10 }],
+    subtitleContext: [],
+    settings: stockSettings,
+    videoMeta
+  });
+  await translateSliceCues({ cues: cues(1), settings: stockSettings, videoMeta: { title: '无标签视频' } });
+
+  assert.equal(requests.length, 3);
+  const [subReq, dmReq, emptyTagReq] = requests.map(r => r.body.messages);
+  assert.match(subReq[0].content, /Video Tags \(游戏实况, 双人联机版鸭科夫, 野兽托邦\)/);
+  assert.match(subReq[1].content, /Video Tags: 游戏实况, 双人联机版鸭科夫, 野兽托邦/);
+  assert.match(dmReq[0].content, /Video Tags \(游戏实况, 双人联机版鸭科夫, 野兽托邦\)/);
+  assert.match(dmReq[1].content, /Video Tags: 游戏实况, 双人联机版鸭科夫, 野兽托邦/);
+  assert.match(emptyTagReq[1].content, /Video Tags: \(None\)/);
+});

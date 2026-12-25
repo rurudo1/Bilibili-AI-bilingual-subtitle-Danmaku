@@ -22,8 +22,11 @@ test('options page keeps explicit zeroes, disabled switches, legacy batch size a
     for (const [, key, value] of tag.matchAll(/\b(min|max|step)="([^"]+)"/g)) fields[id][key] = value;
   }
   globalThis.document = {
+    body: { appendChild() {} },
     getElementById: id => fields[id],
-    createElement: element, querySelectorAll: () => [], addEventListener() {}
+    createElement: () => Object.assign(element(), { click() {}, remove() {} }),
+    querySelectorAll: () => [],
+    addEventListener() {}
   };
   const stored = {
     batchSize: 20, contextLines: 0, prefetchLeadSeconds: 0, sliceOverlapSeconds: 0,
@@ -93,4 +96,29 @@ test('options page keeps explicit zeroes, disabled switches, legacy batch size a
   fields.danmakuCustomBaseUrl.value = 'https://example.org:9443/v2';
   fields.danmakuCustomBaseUrl.oninput();
   assert.equal(fields.danmakuCustomApiKey.value, '');
+
+  // Rules backup import updates glossary, danmaku dict, and prompts without wiping live credentials.
+  fields.translatePreset.value = 'openai';
+  fields.translatePreset.onchange();
+  fields.translateApiKey.value = 'keep-me';
+  const backupJson = JSON.stringify({
+    schema: 'biliqwen-rules-backup',
+    version: 1,
+    rules: {
+      glossary: [{ id: 'g_b', source: '鸭科夫', target: '더코프', scope: '鸭科夫', enabled: true }],
+      danmakuStaticDictByLang: { ko: '豪=굿!' },
+      systemPrompt: 'Restored prompt {{target_lang}} {{video_tags}}'
+    },
+    preferences: { batchSize: 40 }
+  });
+  await fields.backupFileInput.onchange({
+    target: { files: [{ async text() { return backupJson; } }] }
+  });
+  assert.equal(fields.translateApiKey.value, 'keep-me');
+  assert.equal(fields.systemPrompt.value, 'Restored prompt {{target_lang}} {{video_tags}}');
+  assert.equal(fields.batchSize.value, '40');
+  assert.equal(saved.glossary.length, 1);
+  assert.equal(saved.glossary[0].source, '鸭科夫');
+  assert.equal(saved.danmakuStaticDictByLang.ko, '豪=굿!');
+  assert.equal(saved.systemPrompt, 'Restored prompt {{target_lang}} {{video_tags}}');
 });

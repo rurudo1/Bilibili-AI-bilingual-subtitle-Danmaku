@@ -23,6 +23,35 @@ function formatGlossary(entries) {
   return entries.map((g) => `- ${g.source} => ${g.target}`).join('\n');
 }
 
+function formatVideoTags(tags) {
+  const list = Array.isArray(tags)
+    ? tags
+    : typeof tags === 'string'
+      ? tags.split(/[,，|、\n]+/)
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const name = (
+      typeof item === 'string'
+        ? item
+        : item && typeof item === 'object'
+          ? item.tag_name || item.name || item.tagName || ''
+          : ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!name || name.length > 40) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+    if (out.length >= 20) break;
+  }
+  if (out.length === 0) return '(None)';
+  return out.join(', ').slice(0, 240);
+}
+
 function formatContext(contextItems) {
   if (!contextItems || contextItems.length === 0) return '(None)';
   return contextItems
@@ -497,6 +526,7 @@ async function translateSingleBatch(batchCues, contextItems, videoMeta, settings
     source_lang: settings.asrLanguage || 'auto',
     target_lang: targetLang,
     video_title: (videoMeta && videoMeta.title) || '(Unknown)',
+    video_tags: formatVideoTags(videoMeta && videoMeta.tags),
     video_desc: ((videoMeta && videoMeta.desc) || '').slice(0, 240) || '(None)',
     glossary: formatGlossary(matchedGlossary),
     context: formatContext(contextItems),
@@ -634,6 +664,8 @@ async function translateDanmakuSingleBatch(items, subtitleContext, videoMeta, se
     source_lang: settings.asrLanguage || 'auto',
     target_lang: targetLang,
     video_title: (videoMeta && videoMeta.title) || '(Unknown)',
+    video_tags: formatVideoTags(videoMeta && videoMeta.tags),
+    video_desc: ((videoMeta && videoMeta.desc) || '').slice(0, 240) || '(None)',
     glossary: formatGlossary(matchedGlossary),
     subtitle_context: formatSubtitleContextForDanmaku(subtitleContext),
     danmaku_json: JSON.stringify(payload, null, 0)
@@ -801,7 +833,7 @@ export async function testTranslateConnection(settings) {
   const translated = await translateSingleBatch(
     sample,
     [],
-    { title: '测试视频', desc: '' },
+    { title: '测试视频', desc: '', tags: ['游戏实况', '搞笑'] },
     settings
   );
   if (translated[0]?.missing) throw new Error('翻译模型未返回匹配的字幕译文');
@@ -820,6 +852,8 @@ export async function testDanmakuConnection(settings) {
     source_lang: settings.asrLanguage || 'auto',
     target_lang: targetLang,
     video_title: '测试视频',
+    video_tags: '游戏实况, 搞笑',
+    video_desc: '(None)',
     glossary: '(None)',
     subtitle_context: '[10s] 完了完了这把又寄了',
     danmaku_json: JSON.stringify([{ id: 0, t: 12, text: sampleItems[0].text }])

@@ -15,6 +15,11 @@ import {
   mergeSettings
 } from '../shared/config-esm.js';
 import { credentialOrigins } from '../shared/settings-patch.js';
+import {
+  applyRulesBackupToSettings,
+  createRulesBackup,
+  parseRulesBackup
+} from '../shared/backup.js';
 
 let settings = mergeSettings({});
 let formBaseline;
@@ -924,6 +929,58 @@ function bindEvents() {
 
   // Save button
   $('btnSaveAll').addEventListener('click', () => saveAllSettings());
+
+  // Rules & preferences JSON backup / restore (excludes API keys and endpoint bindings)
+  if ($('btnExportBackup')) {
+    $('btnExportBackup').addEventListener('click', () => {
+      const currentForm = collectSettingsFromForm();
+      const backup = createRulesBackup(currentForm);
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const dateStr = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `biliqwen-rules-backup-${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1200);
+      const langCount = Object.keys(backup.rules.danmakuStaticDictByLang || {}).length;
+      showToast(`✓ 已导出备份（${backup.rules.glossary.length} 条术语 · ${langCount} 种弹幕词库 · 不含 API Key）`);
+    });
+  }
+
+  if ($('btnImportBackup') && $('backupFileInput')) {
+    $('btnImportBackup').addEventListener('click', () => {
+      $('backupFileInput').value = '';
+      $('backupFileInput').click();
+    });
+    $('backupFileInput').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const { patch, summary } = parseRulesBackup(text);
+        const parts = [];
+        if (Object.hasOwn(patch, 'glossary')) parts.push(`${summary.glossaryCount} 条术语`);
+        if (summary.danmakuLangs.length) parts.push(`${summary.danmakuLangs.length} 种语言弹幕词库`);
+        if (summary.promptCount) parts.push(`${summary.promptCount} 项 Prompt`);
+        if (summary.preferenceCount) parts.push(`${summary.preferenceCount} 项偏好设置`);
+        const msg = `即将从备份恢复：${parts.join('、')}。\n\n你的 API 地址和 API Key 会保持不变。确定覆盖当前规则并保存吗？`;
+        if (typeof confirm === 'function' && !confirm(msg)) return;
+
+        const currentForm = collectSettingsFromForm();
+        settings = applyRulesBackupToSettings(currentForm, patch);
+        fillFormFromSettings();
+        const ok = await saveAllSettings(`✓ 已恢复备份并保存（${parts.join('、')}）`);
+        if (ok) {
+          showToast(`✓ 已恢复并保存：${parts.join(' · ')}`);
+        }
+      } catch (err) {
+        showToast(`恢复失败：${(err && err.message) || err}`, true);
+      }
+    });
+  }
 
   // Test ASR connection
   $('btnTestAsr').addEventListener('click', async () => {

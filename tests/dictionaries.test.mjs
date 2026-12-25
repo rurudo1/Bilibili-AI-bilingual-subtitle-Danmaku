@@ -33,10 +33,10 @@ test('only unedited Korean examples are excluded in other languages', () => {
 });
 
 test('subtitle and danmaku cache keys follow the same active scopes as translation', () => {
-  const meta = { title: '直播', owner: 'DemoUP', desc: '音乐会' };
+  const meta = { title: '直播', owner: 'DemoUP', desc: '音乐会', tags: ['双人联机版鸭科夫', '野兽托邦'] };
   const term = { source: '乐队', target: 'band', enabled: true };
   const empty = mergeSettings({ glossary: [] });
-  for (const scope of ['预告，DEMOup', '其他 | 音乐', '直播, 录播', '未命中']) {
+  for (const scope of ['预告，DEMOup', '其他 | 音乐', '直播, 录播', '鸭科夫', '未命中']) {
     const settings = mergeSettings({ glossary: [{ ...term, scope }] });
     const matched = scope !== '未命中';
     assert.equal(getActiveGlossary(settings, meta).length, Number(matched));
