@@ -140,4 +140,4 @@ node --test tests/*.test.mjs
 
 ## 许可协议
 
-本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）发布，欢迎 Star、Issue 与 PR（尤其是贡献更多语种的 0-Token 热梗词库！）。
+本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)（`LicenseRef-MITNC-1.1`）发布，欢迎 Star、Issue 与 PR（尤其是贡献更多语种的 0-Token 热梗词库！）。
