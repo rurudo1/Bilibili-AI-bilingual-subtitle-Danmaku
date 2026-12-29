@@ -28,6 +28,21 @@ test('rules backup exports glossary, multi-lang danmaku dicts, prompts and prefe
     danmakuCustomBaseUrl: 'https://dm-relay.example.com/v1/chat/completions',
     danmakuCustomApiKey: 'sk-secret-dm',
     danmakuCustomModel: 'deepseek-v4.1-flash',
+    translatePresetProfiles: {
+      custom: {
+        baseUrl: 'https://saved-profile.example.com/v1/chat/completions',
+        model: 'gemini-4-neon',
+        apiKey: 'sk-saved-profile-key',
+        reuseDashscopeKey: false,
+        reasoningEffort: 'low'
+      }
+    },
+    dashscopeRegionProfiles: {
+      cn: { apiKey: 'sk-saved-cn-asr', customBaseUrl: '', asrModel: 'qwen-audio-3.1-asr-flash-filetrans' }
+    },
+    danmakuProviderProfiles: {
+      custom: { customModel: 'x', customBaseUrl: 'https://saved-dm.example.com/v1', customApiKey: 'sk-saved-dm-key' }
+    },
     targetLanguage: 'ko',
     batchSize: 55,
     systemPrompt: 'Custom system {{target_lang}} {{video_tags}}',
@@ -56,9 +71,14 @@ test('rules backup exports glossary, multi-lang danmaku dicts, prompts and prefe
     'sk-secret-asr',
     'sk-secret-sub',
     'sk-secret-dm',
+    'sk-saved-profile-key',
+    'sk-saved-cn-asr',
+    'sk-saved-dm-key',
     'private-asr.example.com',
     'relay.example.com',
-    'dm-relay.example.com'
+    'dm-relay.example.com',
+    'saved-profile.example.com',
+    'saved-dm.example.com'
   ]) {
     assert.equal(serialized.includes(secret), false, `backup leaked ${secret}`);
   }

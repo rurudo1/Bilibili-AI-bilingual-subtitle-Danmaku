@@ -97,6 +97,72 @@ test('options page keeps explicit zeroes, disabled switches, legacy batch size a
   fields.danmakuCustomBaseUrl.oninput();
   assert.equal(fields.danmakuCustomApiKey.value, '');
 
+  // Switching back to previously configured providers restores all saved fields without leaking across providers.
+  fields.translatePreset.value = 'openai';
+  fields.translatePreset.onchange();
+  assert.equal(fields.translateBaseUrl.value, 'https://api.openai.com/other');
+  assert.equal(fields.translateApiKey.value, 'sub');
+
+  fields.translatePreset.value = 'custom';
+  fields.translatePreset.onchange();
+  assert.equal(fields.translateBaseUrl.value, '');
+  assert.equal(fields.translateApiKey.value, '');
+  fields.translateBaseUrl.value = 'https://api.apikey.fan/v1/chat/completions';
+  fields.translateBaseUrl.oninput();
+  fields.translateApiKey.value = 'sk-custom-relay';
+  fields.translateModel.value = 'gemini-4-neon';
+  fields.translateReasoningEffort.value = 'low';
+
+  fields.translatePreset.value = 'gemini_aistudio';
+  fields.translatePreset.onchange();
+  assert.equal(fields.translateApiKey.value, '');
+  assert.equal(fields.translateModel.value, 'gemini-4-hydrogen');
+  fields.translateApiKey.value = 'AIza-google-key';
+  fields.translateModel.value = 'gemini-4-neon';
+
+  // Switch back to custom: URL, API key, model, and reasoning effort are all restored intact!
+  fields.translatePreset.value = 'custom';
+  fields.translatePreset.onchange();
+  assert.equal(fields.translateBaseUrl.value, 'https://api.apikey.fan/v1/chat/completions');
+  assert.equal(fields.translateApiKey.value, 'sk-custom-relay');
+  assert.equal(fields.translateModel.value, 'gemini-4-neon');
+  assert.equal(fields.translateReasoningEffort.value, 'low');
+
+  // Switch back to Google AI Studio: its saved key & model are also preserved!
+  fields.translatePreset.value = 'gemini_aistudio';
+  fields.translatePreset.onchange();
+  assert.equal(fields.translateApiKey.value, 'AIza-google-key');
+  assert.equal(fields.translateModel.value, 'gemini-4-neon');
+
+  // Persist both profiles via Save All
+  await fields.btnSaveAll.onclick();
+  assert.equal(saved.translatePresetProfiles.custom.baseUrl, 'https://api.apikey.fan/v1/chat/completions');
+  assert.equal(saved.translatePresetProfiles.custom.apiKey, 'sk-custom-relay');
+  assert.equal(saved.translatePresetProfiles.custom.model, 'gemini-4-neon');
+  assert.equal(saved.translatePresetProfiles.custom.reasoningEffort, 'low');
+  assert.equal(saved.translatePresetProfiles.gemini_aistudio.apiKey, 'AIza-google-key');
+
+  // DashScope region switch preserves cn key when returning from intl
+  fields.dashscopeRegion.value = 'cn';
+  fields.dashscopeRegion.onchange();
+  assert.equal(fields.dashscopeApiKey.value, 'asr');
+
+  // Danmaku provider switch preserves custom endpoint/key/model across dashscope_cn round-trip
+  fields.danmakuProvider.value = 'custom';
+  fields.danmakuProvider.onchange();
+  fields.danmakuCustomBaseUrl.value = 'https://dm.example.org/v1/chat/completions';
+  fields.danmakuCustomBaseUrl.oninput();
+  fields.danmakuCustomApiKey.value = 'sk-dm-custom';
+  fields.danmakuCustomModel.value = 'dm-model-x';
+  fields.danmakuProvider.value = 'dashscope_cn';
+  fields.danmakuProvider.onchange();
+  fields.danmakuCustomModel.value = 'deepseek-v4.1-flash';
+  fields.danmakuProvider.value = 'custom';
+  fields.danmakuProvider.onchange();
+  assert.equal(fields.danmakuCustomBaseUrl.value, 'https://dm.example.org/v1/chat/completions');
+  assert.equal(fields.danmakuCustomApiKey.value, 'sk-dm-custom');
+  assert.equal(fields.danmakuCustomModel.value, 'dm-model-x');
+
   // Rules backup import updates glossary, danmaku dict, and prompts without wiping live credentials.
   fields.translatePreset.value = 'openai';
   fields.translatePreset.onchange();

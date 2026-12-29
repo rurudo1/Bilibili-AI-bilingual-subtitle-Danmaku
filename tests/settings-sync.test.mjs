@@ -29,6 +29,50 @@ test('credentials stay with exact origins, including custom URLs and regional Da
   const fresh = applySettingsPatch(changed, { translateApiKey: 'new' }, credentialOrigins(changed));
   assert.equal(fresh.translateApiKey, 'new');
   assert.equal(applySettingsPatch(fresh, { translateBaseUrl: 'http://dashscope.aliyuncs.com.example.org/' }).translateApiKey, '');
+
+  // Per-provider profiles merge cleanly across patches and sanitize invalid URLs.
+  const withCustom = applySettingsPatch(current, {
+    translatePreset: 'custom',
+    translateReuseDashscopeKey: false,
+    translateBaseUrl: 'https://relay.example.org/v1/chat/completions',
+    translateModel: 'gemini-4-neon',
+    translateApiKey: 'sk-relay',
+    translatePresetProfiles: {
+      custom: {
+        baseUrl: 'https://relay.example.org/v1/chat/completions',
+        model: 'gemini-4-neon',
+        apiKey: 'sk-relay',
+        reuseDashscopeKey: false,
+        reasoningEffort: 'low'
+      },
+      broken: {
+        baseUrl: 'not-a-url',
+        model: 'bad',
+        apiKey: 'should-be-cleared',
+        reuseDashscopeKey: true,
+        reasoningEffort: ''
+      }
+    }
+  });
+  assert.equal(withCustom.translatePresetProfiles.custom.apiKey, 'sk-relay');
+  assert.equal(withCustom.translatePresetProfiles.broken.apiKey, '');
+  assert.equal(withCustom.translatePresetProfiles.broken.reuseDashscopeKey, false);
+  const switchedToGoogle = applySettingsPatch(withCustom, {
+    translatePreset: 'gemini_aistudio',
+    translateBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    translateApiKey: 'AIza-google',
+    translatePresetProfiles: {
+      gemini_aistudio: {
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+        model: 'gemini-4-hydrogen',
+        apiKey: 'AIza-google',
+        reuseDashscopeKey: false,
+        reasoningEffort: 'low'
+      }
+    }
+  });
+  assert.equal(switchedToGoogle.translatePresetProfiles.custom.apiKey, 'sk-relay');
+  assert.equal(switchedToGoogle.translatePresetProfiles.gemini_aistudio.apiKey, 'AIza-google');
 });
 
 test('worker merges concurrent patches and refuses cross-region danmaku reuse before fetch', async t => {

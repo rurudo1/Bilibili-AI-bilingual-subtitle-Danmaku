@@ -8,13 +8,14 @@ import {
   DEFAULT_USER_PROMPT,
   DEFAULT_DANMAKU_SYSTEM_PROMPT,
   DEFAULT_DANMAKU_USER_PROMPT,
+  getDashScopeBaseUrl,
   getDefaultDanmakuStaticText,
   getDanmakuStaticDictForLang,
   mergeDanmakuStaticDictText,
   getEffectiveDanmakuTranslateConfig,
   mergeSettings
 } from '../shared/config-esm.js';
-import { credentialOrigins } from '../shared/settings-patch.js';
+import { credentialOrigins, endpointOrigin } from '../shared/settings-patch.js';
 import {
   applyRulesBackupToSettings,
   createRulesBackup,
@@ -27,6 +28,9 @@ let boundOrigins;
 let toastTimer = null;
 let editingDmDictLang = 'ko';
 let dmDictDirty = false;
+let activeTranslatePreset = 'dashscope_cn';
+let activeDashscopeRegion = 'cn';
+let activeDanmakuProvider = 'follow';
 
 function $(id) {
   return document.getElementById(id);
@@ -135,6 +139,7 @@ function syncConditionalVisibility() {
 function fillFormFromSettings() {
   $('dashscopeApiKey').value = settings.dashscopeApiKey || '';
   $('dashscopeRegion').value = settings.dashscopeRegion || 'cn';
+  activeDashscopeRegion = $('dashscopeRegion').value || 'cn';
   $('dashscopeCustomBaseUrl').value = settings.dashscopeCustomBaseUrl ?? DEFAULT_SETTINGS.dashscopeCustomBaseUrl;
   $('asrModel').value = settings.asrModel || 'qwen-audio-3.1-asr-flash-filetrans';
   $('asrLanguage').value = settings.asrLanguage || 'zh';
@@ -143,6 +148,7 @@ function fillFormFromSettings() {
   $('asrExtraParamsJson').value = settings.asrExtraParamsJson || '';
 
   $('translatePreset').value = settings.translatePreset || 'dashscope_cn';
+  activeTranslatePreset = $('translatePreset').value || 'dashscope_cn';
   $('translateReuseDashscopeKey').checked = Boolean(settings.translateReuseDashscopeKey);
   $('translateApiKey').value = settings.translateApiKey || '';
   $('translateBaseUrl').value = settings.translateBaseUrl || '';
@@ -158,6 +164,7 @@ function fillFormFromSettings() {
   $('danmakuMinWeight').value = settings.danmakuMinWeight ?? 1;
   $('danmakuBatchSize').value = Math.max(10, Math.min(120, Number(settings.danmakuBatchSize) || DEFAULT_SETTINGS.danmakuBatchSize));
   $('danmakuProvider').value = settings.danmakuProvider || 'follow';
+  activeDanmakuProvider = $('danmakuProvider').value || 'follow';
   $('danmakuCustomBaseUrl').value = settings.danmakuCustomBaseUrl || '';
   $('danmakuCustomApiKey').value = settings.danmakuCustomApiKey || '';
   $('danmakuCustomModel').value = settings.danmakuCustomModel || '';
@@ -226,6 +233,84 @@ function syncCurrentDmDictToMemory() {
   settings.danmakuStaticDictByLang[editingDmDictLang] = $('danmakuStaticDictText').value;
 }
 
+function isDefaultTranslatePresetState(presetKey, state) {
+  const preset = TRANSLATE_PRESETS[presetKey];
+  if (!preset) return false;
+  return (
+    state.baseUrl === (preset.baseUrl || '') &&
+    state.model === (preset.defaultModel || '') &&
+    state.apiKey === '' &&
+    state.reasoningEffort === (preset.defaultReasoningEffort || '') &&
+    state.reuseDashscopeKey === Boolean(preset.reuseDashscopeKey)
+  );
+}
+
+function saveTranslateProfileFromForm(presetKey) {
+  if (!presetKey) return;
+  if (!settings.translatePresetProfiles || typeof settings.translatePresetProfiles !== 'object') {
+    settings.translatePresetProfiles = {};
+  }
+  const baseUrl = $('translateBaseUrl').value.trim();
+  const model = $('translateModel').value.trim();
+  const apiKey = $('translateApiKey').value.trim();
+  const reuseDashscopeKey = $('translateReuseDashscopeKey').checked;
+  const reasoningEffort = $('translateReasoningEffort').value;
+  const nextProf = {
+    baseUrl,
+    model,
+    apiKey: endpointOrigin(baseUrl) ? apiKey : '',
+    reuseDashscopeKey,
+    reasoningEffort
+  };
+  const isEmpty = !baseUrl && !model && !apiKey && !reasoningEffort && !reuseDashscopeKey;
+  if (isEmpty || (!settings.translatePresetProfiles[presetKey] && isDefaultTranslatePresetState(presetKey, nextProf))) {
+    if (isEmpty) delete settings.translatePresetProfiles[presetKey];
+    return;
+  }
+  settings.translatePresetProfiles[presetKey] = nextProf;
+}
+
+function saveDashscopeRegionProfileFromForm(regionKey) {
+  if (!regionKey) return;
+  if (!settings.dashscopeRegionProfiles || typeof settings.dashscopeRegionProfiles !== 'object') {
+    settings.dashscopeRegionProfiles = {};
+  }
+  const customBaseUrl = $('dashscopeCustomBaseUrl').value.trim();
+  const apiKey = $('dashscopeApiKey').value.trim();
+  const asrModel = $('asrModel').value.trim();
+  const url = regionKey === 'custom'
+    ? customBaseUrl
+    : getDashScopeBaseUrl({ dashscopeRegion: regionKey });
+  if (!apiKey && (regionKey !== 'custom' || !customBaseUrl)) return;
+  settings.dashscopeRegionProfiles[regionKey] = {
+    apiKey: endpointOrigin(url) ? apiKey : '',
+    customBaseUrl: regionKey === 'custom' ? customBaseUrl : '',
+    asrModel
+  };
+}
+
+function saveDanmakuProviderProfileFromForm(providerKey) {
+  if (!providerKey) return;
+  if (!settings.danmakuProviderProfiles || typeof settings.danmakuProviderProfiles !== 'object') {
+    settings.danmakuProviderProfiles = {};
+  }
+  const customModel = $('danmakuCustomModel').value.trim();
+  const customBaseUrl = $('danmakuCustomBaseUrl').value.trim();
+  const customApiKey = $('danmakuCustomApiKey').value.trim();
+  if (!customModel && (providerKey !== 'custom' || (!customBaseUrl && !customApiKey))) return;
+  settings.danmakuProviderProfiles[providerKey] = {
+    customModel,
+    customBaseUrl: providerKey === 'custom' ? customBaseUrl : '',
+    customApiKey: providerKey === 'custom' && endpointOrigin(customBaseUrl) ? customApiKey : ''
+  };
+}
+
+function syncActiveProviderProfilesToMemory() {
+  saveTranslateProfileFromForm($('translatePreset').value || activeTranslatePreset);
+  saveDashscopeRegionProfileFromForm($('dashscopeRegion').value || activeDashscopeRegion);
+  saveDanmakuProviderProfileFromForm($('danmakuProvider').value || activeDanmakuProvider);
+}
+
 function syncCredentialOrigins() {
   const next = credentialOrigins({
     dashscopeRegion: $('dashscopeRegion').value,
@@ -247,12 +332,14 @@ function syncCredentialOrigins() {
 function collectSettingsFromForm() {
   syncCredentialOrigins();
   syncCurrentDmDictToMemory();
+  syncActiveProviderProfilesToMemory();
   const targetLang = $('targetLanguage').value || 'ko';
   return mergeSettings({
     ...settings,
     dashscopeApiKey: $('dashscopeApiKey').value.trim(),
     dashscopeRegion: $('dashscopeRegion').value,
     dashscopeCustomBaseUrl: $('dashscopeCustomBaseUrl').value.trim(),
+    dashscopeRegionProfiles: settings.dashscopeRegionProfiles || {},
     asrModel: $('asrModel').value.trim() || 'qwen-audio-3.1-asr-flash-filetrans',
     asrLanguage: $('asrLanguage').value,
     asrEnableWords: $('asrEnableWords').checked,
@@ -267,6 +354,7 @@ function collectSettingsFromForm() {
     translateTemperature: Number($('translateTemperature').value),
     translateReasoningEffort: $('translateReasoningEffort').value,
     subtitleDisableThinking: $('subtitleDisableThinking').checked,
+    translatePresetProfiles: settings.translatePresetProfiles || {},
 
     danmakuEnabled: $('danmakuEnabled').checked,
     danmakuUseStaticDict: $('danmakuUseStaticDict').checked,
@@ -278,6 +366,7 @@ function collectSettingsFromForm() {
     danmakuCustomBaseUrl: $('danmakuCustomBaseUrl').value.trim(),
     danmakuCustomApiKey: $('danmakuCustomApiKey').value.trim(),
     danmakuCustomModel: $('danmakuCustomModel').value.trim(),
+    danmakuProviderProfiles: settings.danmakuProviderProfiles || {},
     danmakuSystemPrompt: $('danmakuSystemPrompt').value,
     danmakuUserPrompt: $('danmakuUserPrompt').value,
 
@@ -327,6 +416,12 @@ function changedFields(form) {
     if (key === 'danmakuStaticDictByLang') {
       const edits = Object.entries(value).filter(([lang, text]) =>
         (formBaseline[key][lang] ?? getDefaultDanmakuStaticText(lang)) !== text);
+      if (edits.length) patch[key] = Object.fromEntries(edits);
+    } else if (['translatePresetProfiles', 'dashscopeRegionProfiles', 'danmakuProviderProfiles'].includes(key)) {
+      const baseMap = formBaseline[key] || {};
+      const edits = Object.entries(value || {}).filter(
+        ([k, v]) => JSON.stringify(baseMap[k]) !== JSON.stringify(v)
+      );
       if (edits.length) patch[key] = Object.fromEntries(edits);
     } else if (JSON.stringify(value) !== JSON.stringify(formBaseline[key])) {
       patch[key] = value;
@@ -646,7 +741,29 @@ function bindEvents() {
     syncCredentialOrigins();
     syncConditionalVisibility();
   }
-  $('dashscopeRegion').addEventListener('change', onEndpointChange);
+  $('dashscopeRegion').addEventListener('change', () => {
+    const prevRegion = activeDashscopeRegion;
+    const nextRegion = $('dashscopeRegion').value || 'cn';
+    if (prevRegion && prevRegion !== nextRegion) {
+      saveDashscopeRegionProfileFromForm(prevRegion);
+    }
+    activeDashscopeRegion = nextRegion;
+    const savedProf = settings.dashscopeRegionProfiles && settings.dashscopeRegionProfiles[nextRegion];
+    if (savedProf) {
+      if (nextRegion === 'custom' && savedProf.customBaseUrl) {
+        $('dashscopeCustomBaseUrl').value = savedProf.customBaseUrl;
+      }
+      const nextUrl = nextRegion === 'custom'
+        ? $('dashscopeCustomBaseUrl').value.trim()
+        : getDashScopeBaseUrl({ dashscopeRegion: nextRegion });
+      const nextOrigin = endpointOrigin(nextUrl);
+      $('dashscopeApiKey').value = nextOrigin ? (savedProf.apiKey || '') : '';
+      boundOrigins = { ...boundOrigins, dashscopeApiKey: nextOrigin };
+    } else {
+      $('dashscopeApiKey').value = '';
+    }
+    onEndpointChange();
+  });
   for (const id of ['dashscopeCustomBaseUrl', 'translateBaseUrl', 'danmakuCustomBaseUrl']) {
     $(id).addEventListener('input', onEndpointChange);
     $(id).addEventListener('change', onEndpointChange);
@@ -658,25 +775,81 @@ function bindEvents() {
   $('batchSize').addEventListener('input', syncConditionalVisibility);
   $('allowAsrFallback').addEventListener('change', syncConditionalVisibility);
   $('danmakuProvider').addEventListener('change', () => {
-    const prov = $('danmakuProvider').value;
-    const curModel = $('danmakuCustomModel').value.trim().toLowerCase();
-    if ((prov === 'dashscope_cn' || prov === 'dashscope_intl') && (!curModel || curModel.startsWith('gemini'))) {
-      $('danmakuCustomModel').value = 'qwen-flash';
+    const prevProv = activeDanmakuProvider;
+    const nextProv = $('danmakuProvider').value || 'follow';
+    if (prevProv && prevProv !== nextProv) {
+      saveDanmakuProviderProfileFromForm(prevProv);
     }
-    syncConditionalVisibility();
+    activeDanmakuProvider = nextProv;
+    const savedProf = settings.danmakuProviderProfiles && settings.danmakuProviderProfiles[nextProv];
+    if (savedProf) {
+      $('danmakuCustomModel').value = savedProf.customModel || '';
+      if (nextProv === 'custom') {
+        $('danmakuCustomBaseUrl').value = savedProf.customBaseUrl || '';
+        const nextOrigin = endpointOrigin($('danmakuCustomBaseUrl').value.trim());
+        $('danmakuCustomApiKey').value = nextOrigin ? (savedProf.customApiKey || '') : '';
+        boundOrigins = { ...boundOrigins, danmakuCustomApiKey: nextOrigin };
+      }
+    } else {
+      const curModel = $('danmakuCustomModel').value.trim().toLowerCase();
+      if ((nextProv === 'dashscope_cn' || nextProv === 'dashscope_intl') && (!curModel || curModel.startsWith('gemini'))) {
+        $('danmakuCustomModel').value = 'qwen-flash';
+      } else if (nextProv === 'custom') {
+        $('danmakuCustomBaseUrl').value = '';
+        $('danmakuCustomApiKey').value = '';
+        boundOrigins = { ...boundOrigins, danmakuCustomApiKey: '' };
+      }
+    }
+    onEndpointChange();
   });
   $('danmakuCustomModel').addEventListener('input', updateDanmakuEffectiveHint);
 
-  // Preset switch auto-fills baseUrl, model, reuseKey & reasoningEffort
+  // Preset switch saves previous preset profile and restores target preset's saved settings (or defaults)
   $('translatePreset').addEventListener('change', () => {
-    const preset = TRANSLATE_PRESETS[$('translatePreset').value];
+    const prevPreset = activeTranslatePreset;
+    const nextPreset = $('translatePreset').value;
+    const preset = TRANSLATE_PRESETS[nextPreset];
     if (!preset) return;
+    if (prevPreset && prevPreset !== nextPreset) {
+      saveTranslateProfileFromForm(prevPreset);
+    }
+    activeTranslatePreset = nextPreset;
+
+    const savedProf = settings.translatePresetProfiles && settings.translatePresetProfiles[nextPreset];
+    if (savedProf) {
+      const targetUrl = String(savedProf.baseUrl || preset.baseUrl || '').trim();
+      const targetOrigin = endpointOrigin(targetUrl);
+      const dashOrigin = endpointOrigin(
+        $('dashscopeRegion').value === 'custom'
+          ? $('dashscopeCustomBaseUrl').value.trim()
+          : getDashScopeBaseUrl({ dashscopeRegion: $('dashscopeRegion').value })
+      );
+      $('translateBaseUrl').value = targetUrl;
+      $('translateModel').value = savedProf.model || preset.defaultModel || '';
+      $('translateReuseDashscopeKey').checked = Boolean(
+        savedProf.reuseDashscopeKey && targetOrigin && dashOrigin && targetOrigin === dashOrigin
+      );
+      $('translateReasoningEffort').value =
+        typeof savedProf.reasoningEffort === 'string'
+          ? savedProf.reasoningEffort
+          : typeof preset.defaultReasoningEffort === 'string'
+            ? preset.defaultReasoningEffort
+            : '';
+      $('translateApiKey').value = targetOrigin ? (savedProf.apiKey || '') : '';
+      boundOrigins = { ...boundOrigins, translateApiKey: targetOrigin };
+      onEndpointChange();
+      showToast(`已恢复「${preset.name}」保存的配置`);
+      return;
+    }
+
     $('translateBaseUrl').value = preset.baseUrl;
     if (preset.defaultModel) $('translateModel').value = preset.defaultModel;
+    else if (nextPreset === 'custom') $('translateModel').value = '';
     $('translateReuseDashscopeKey').checked = Boolean(preset.reuseDashscopeKey);
     if (typeof preset.defaultReasoningEffort === 'string') {
       $('translateReasoningEffort').value = preset.defaultReasoningEffort;
     }
+    $('translateApiKey').value = '';
     onEndpointChange();
   });
 

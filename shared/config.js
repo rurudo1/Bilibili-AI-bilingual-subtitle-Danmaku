@@ -517,6 +517,7 @@ Video Tags: {{video_tags}}
     dashscopeApiKey: '',
     dashscopeRegion: 'cn', // 'cn' | 'intl' | 'custom'
     dashscopeCustomBaseUrl: 'https://dashscope.aliyuncs.com',
+    dashscopeRegionProfiles: {}, // { [region]: { apiKey, customBaseUrl, asrModel } }
     asrModel: 'qwen-audio-3.1-asr-flash-filetrans',
     asrLanguage: 'zh',
     asrEnableItn: true,
@@ -532,6 +533,7 @@ Video Tags: {{video_tags}}
     translateTemperature: 0.3,
     translateReasoningEffort: '', // '' | 'minimal' | 'low' | 'medium' | 'high'
     subtitleDisableThinking: true, // For supported models when no explicit effort was selected
+    translatePresetProfiles: {}, // { [preset]: { baseUrl, model, apiKey, reuseDashscopeKey, reasoningEffort } }
 
     // Target language & batching
     targetLanguage: 'ko',
@@ -575,6 +577,7 @@ Video Tags: {{video_tags}}
     danmakuCustomBaseUrl: '',
     danmakuCustomApiKey: '',
     danmakuCustomModel: '', // Leave empty to reuse translateModel, or e.g. 'gemini-3.5-flash-lite' / 'qwen-flash'
+    danmakuProviderProfiles: {}, // { [provider]: { customModel, customBaseUrl, customApiKey } }
     danmakuSystemPrompt: DEFAULT_DANMAKU_SYSTEM_PROMPT,
     danmakuUserPrompt: DEFAULT_DANMAKU_USER_PROMPT,
 
@@ -679,11 +682,59 @@ Video Tags: {{video_tags}}
     return Object.assign({ provider: 'follow' }, base);
   }
 
+  function cloneProfileMap(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (k && v && typeof v === 'object' && !Array.isArray(v)) {
+        out[k] = Object.assign({}, v);
+      }
+    }
+    return out;
+  }
+
   function mergeSettings(stored) {
     const merged = Object.assign({}, DEFAULT_SETTINGS, stored || {});
     // The options editor mutates its rows. Keep the shipped examples immutable.
     const glossary = Array.isArray(merged.glossary) ? merged.glossary : DEFAULT_SETTINGS.glossary;
     merged.glossary = glossary.map(entry => ({ ...entry }));
+    merged.translatePresetProfiles = cloneProfileMap(merged.translatePresetProfiles);
+    merged.dashscopeRegionProfiles = cloneProfileMap(merged.dashscopeRegionProfiles);
+    merged.danmakuProviderProfiles = cloneProfileMap(merged.danmakuProviderProfiles);
+    // Seed active preset/region/provider profile on first load if user already configured it,
+    // so switching away and back immediately preserves existing custom settings.
+    const activePreset = merged.translatePreset || 'dashscope_cn';
+    if (
+      !merged.translatePresetProfiles[activePreset] &&
+      (merged.translateBaseUrl || merged.translateModel || merged.translateApiKey || merged.translateReasoningEffort)
+    ) {
+      merged.translatePresetProfiles[activePreset] = {
+        baseUrl: String(merged.translateBaseUrl || '').trim(),
+        model: String(merged.translateModel || '').trim(),
+        apiKey: String(merged.translateApiKey || '').trim(),
+        reuseDashscopeKey: Boolean(merged.translateReuseDashscopeKey),
+        reasoningEffort: String(merged.translateReasoningEffort || '').trim()
+      };
+    }
+    const activeRegion = merged.dashscopeRegion || 'cn';
+    if (!merged.dashscopeRegionProfiles[activeRegion] && merged.dashscopeApiKey) {
+      merged.dashscopeRegionProfiles[activeRegion] = {
+        apiKey: String(merged.dashscopeApiKey || '').trim(),
+        customBaseUrl: String(merged.dashscopeCustomBaseUrl || '').trim(),
+        asrModel: String(merged.asrModel || '').trim()
+      };
+    }
+    const activeDmProv = merged.danmakuProvider || 'follow';
+    if (
+      !merged.danmakuProviderProfiles[activeDmProv] &&
+      (merged.danmakuCustomModel || merged.danmakuCustomBaseUrl || merged.danmakuCustomApiKey)
+    ) {
+      merged.danmakuProviderProfiles[activeDmProv] = {
+        customModel: String(merged.danmakuCustomModel || '').trim(),
+        customBaseUrl: String(merged.danmakuCustomBaseUrl || '').trim(),
+        customApiKey: String(merged.danmakuCustomApiKey || '').trim()
+      };
+    }
     if (!merged.danmakuStaticDictByLang || typeof merged.danmakuStaticDictByLang !== 'object' || Array.isArray(merged.danmakuStaticDictByLang)) {
       merged.danmakuStaticDictByLang = {};
     } else {
